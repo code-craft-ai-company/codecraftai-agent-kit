@@ -266,27 +266,83 @@ class LocalStorageService(StorageService):
         self._base_directory = base_directory if base_directory is not None else os.path.join(os.getcwd(), ".local-storage")
         return
 
+    def _refuse_path(self, operation_name: str, container_name: str, object_key: str,
+                     reason: str) -> None:
+        """
+            Raises the StorageError for a container name or object key that would
+            address a path outside the storage directory (MYT-005).
+
+            :param operation_name: The operation name for the error.
+            :param container_name: The container name.
+            :param object_key: The object key, or None.
+            :param reason: Why the name or key is refused.
+
+            :raises: StorageError
+        """
+        err_msg = "Refused local storage path: {} (container={!r}, key={!r}).".format(
+            reason, container_name, object_key
+        )
+        logger.warning("%s", err_msg)
+        raise StorageError(
+            err_msg,
+            operation_name=operation_name,
+            container_name=container_name,
+            object_key=object_key,
+            cause=PermissionError(err_msg),
+            platform_type=PlatformType.LOCAL
+        )
+
     def _container_path(self, container_name: str) -> str:
         """
-            Returns the file system path for a container.
+            Returns the file system path for a container. The container name
+            must be a single path segment.
 
             :param container_name: Name of the container.
 
             :returns: The absolute path string.
+            :raises: StorageError when the name is not a single safe path segment.
         """
+        is_segment = isinstance(container_name, str) and len(container_name) > 0 \
+            and container_name not in (".", "..") and "\0" not in container_name \
+            and "/" not in container_name and "\\" not in container_name \
+            and not os.path.isabs(container_name) and os.path.splitdrive(container_name)[0] == ""
+        if not is_segment:
+            self._refuse_path("container_path", container_name, None,
+                              "a container name must be a single path segment")
+
         rtnval = os.path.join(self._base_directory, container_name)
         return rtnval
 
     def _object_path(self, container_name: str, object_key: str) -> str:
         """
-            Returns the file system path for an object within a container.
+            Returns the file system path for an object within a container. The
+            key may contain '/' separators but must resolve inside the container.
 
             :param container_name: Name of the container.
             :param object_key: Key identifying the object.
 
             :returns: The absolute path string.
+            :raises: StorageError when the key resolves outside the container.
         """
-        rtnval = os.path.join(self._base_directory, container_name, object_key)
+        container_path = self._container_path(container_name)
+
+        is_relative_key = isinstance(object_key, str) and len(object_key) > 0 \
+            and "\0" not in object_key and not os.path.isabs(object_key) \
+            and not object_key.startswith(("/", "\\")) and os.path.splitdrive(object_key)[0] == ""
+        if not is_relative_key:
+            self._refuse_path("object_path", container_name, object_key,
+                              "an object key must be a relative path")
+
+        rtnval = os.path.join(container_path, object_key)
+
+        real_container = os.path.realpath(container_path)
+        real_object = os.path.realpath(rtnval)
+        is_inside = real_object != real_container and \
+            os.path.commonpath([real_container, real_object]) == real_container
+        if not is_inside:
+            self._refuse_path("object_path", container_name, object_key,
+                              "the object key resolves outside the container")
+
         return rtnval
 
     def _meta_path(self, container_name: str, object_key: str) -> str:
@@ -298,7 +354,7 @@ class LocalStorageService(StorageService):
 
             :returns: The absolute path string for the .meta.json file.
         """
-        rtnval = os.path.join(self._base_directory, container_name, object_key + ".meta.json")
+        rtnval = self._object_path(container_name, object_key) + ".meta.json"
         return rtnval
 
     def put_object(self, container_name: str, object_key: str,

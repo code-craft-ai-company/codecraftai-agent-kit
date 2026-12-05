@@ -166,7 +166,9 @@ class StubPlatformAdapter(PlatformAdapter):
 
 ALL_CLOUD_ENV_VARS = [
     "AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV", "AWS_REGION",
+    "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_INSTANCE_ID",
     "AZURE_FUNCTIONS_ENVIRONMENT", "WEBSITE_SITE_NAME", "AZURE_REGION",
+    "K_SERVICE", "FUNCTION_TARGET",
     "GOOGLE_CLOUD_PROJECT", "FUNCTION_NAME", "GCP_REGION",
 ]
 
@@ -496,9 +498,14 @@ def test_create_auto_raises_platform_error_on_failure():
     saved = _save_env_vars()
     _clear_all_cloud_env_vars()
 
-    # Set conflicting cloud env vars to trigger PlatformDetectionError
-    os.environ["AWS_LAMBDA_FUNCTION_NAME"] = "my-function"
-    os.environ["AZURE_FUNCTIONS_ENVIRONMENT"] = "Production"
+    # A detection conflict no longer fails (MYT-853: LOCAL with a warning), so
+    # make the built-in adapter creation fail unexpectedly instead.
+    original_create_builtin_adapter = PlatformRuntime.__dict__["_create_builtin_adapter"]
+
+    def _failing_create_builtin_adapter(cls, platform_type, configuration):
+        raise RuntimeError("adapter construction failed")
+
+    PlatformRuntime._create_builtin_adapter = classmethod(_failing_create_builtin_adapter)
 
     try:
         caught = False
@@ -508,9 +515,10 @@ def test_create_auto_raises_platform_error_on_failure():
             caught = True
 
         assert caught is True, (
-            "create_auto should raise PlatformError on detection conflict"
+            "create_auto should raise PlatformError when auto-configuration fails"
         )
     finally:
+        PlatformRuntime._create_builtin_adapter = original_create_builtin_adapter
         _restore_env_vars(saved)
 
     return

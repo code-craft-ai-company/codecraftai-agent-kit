@@ -3,6 +3,7 @@
     components for an Agent in the Error Handling & Resilience feature.
 """
 
+import functools
 import logging
 
 from ccai.agentkit.circuitbreakerregistry import CircuitBreakerRegistry
@@ -106,7 +107,12 @@ class ResiliencePipeline:
         """
         op_name = operation_name if operation_name is not None else "unknown"
 
-        # Step 1: Check circuit breaker
+        # Step 1: Resolve the circuit breaker.  The protected call runs inside the retry
+        # and degradation steps below (MYT-314), so a circuit-breaker call is retried,
+        # degraded and dead-lettered like any other operation.
+        protected_op = callable_op
+        dependency_name = operation_name
+
         if circuit_breaker_name is not None and self._circuit_breaker_registry is not None:
             cb = self._circuit_breaker_registry.lookup(circuit_breaker_name)
             if cb is None:
@@ -114,41 +120,33 @@ class ResiliencePipeline:
                     "Circuit breaker '{}' not found".format(circuit_breaker_name)
                 )
 
-            try:
-                result = cb.execute(callable_op)
-                return result
-            except CircuitBreakerOpenError:
-                # Try degradation fallback
-                if self._degradation_manager is not None:
-                    fallback = self._degradation_manager.report_failure(
-                        circuit_breaker_name,
-                        CircuitBreakerOpenError(circuit_breaker_name, circuit_breaker_name, 0.0)
-                    )
-                    if fallback is not None:
-                        return fallback
-                raise
-            except Exception:
-                raise
+            protected_op = functools.partial(cb.execute, callable_op)
+            if dependency_name is None:
+                dependency_name = circuit_breaker_name
 
-        # Step 2: Execute with retry
-        if self._retry_executor is not None:
-            policy = retry_policy if retry_policy is not None else self._configuration.default_retry_policy
-            executor = RetryExecutor(policy) if retry_policy is not None else self._retry_executor
-            retry_result = executor.execute(callable_op)
+        # Step 2: Execute with retry.  A per-call retry_policy is honoured even when the
+        # configuration has no default retry policy.
+        executor = self._retry_executor
+        if retry_policy is not None:
+            executor = RetryExecutor(retry_policy)
+
+        if executor is not None:
+            retry_result = executor.execute(protected_op)
 
             if retry_result.is_success:
+                self._report_recovery(dependency_name)
                 return retry_result.result
 
             # All retries exhausted
             final_exception = retry_result.exception
 
             # Try degradation
-            if self._degradation_manager is not None and operation_name is not None:
-                fallback = self._degradation_manager.report_failure(
-                    operation_name, final_exception
-                )
-                if fallback is not None:
-                    return fallback
+            fallback = self._apply_degradation(dependency_name, final_exception)
+            if fallback is not None:
+                return fallback
+
+            if isinstance(final_exception, CircuitBreakerOpenError):
+                raise final_exception
 
             # Enqueue to dead letter
             if self._dead_letter_queue is not None:
@@ -168,8 +166,12 @@ class ResiliencePipeline:
 
         # Step 3: No retry executor, just call directly
         try:
-            result = callable_op()
-            return result
+            result = protected_op()
+        except CircuitBreakerOpenError as open_err:
+            fallback = self._apply_degradation(dependency_name, open_err)
+            if fallback is not None:
+                return fallback
+            raise
         except Exception as exc:
             if self._dead_letter_queue is not None:
                 self._dead_letter_queue.enqueue(
@@ -181,6 +183,38 @@ class ResiliencePipeline:
                     agent_identifier=self._agent_identifier
                 )
             raise
+
+        self._report_recovery(dependency_name)
+        return result
+
+    def _apply_degradation(self, dependency_name: str, exception: Exception):
+        """
+            Reports a failure of the dependency to the DegradationManager and returns the
+            fallback its registered DegradationPolicy supplies.
+
+            :param dependency_name: The dependency (operation or circuit breaker) name, or None.
+            :param exception: The exception of the failed operation.
+
+            :returns: The fallback value, or None when there is no fallback.
+        """
+        fallback = None
+
+        if self._degradation_manager is not None and dependency_name is not None:
+            fallback = self._degradation_manager.report_failure(dependency_name, exception)
+
+        return fallback
+
+    def _report_recovery(self, dependency_name: str) -> None:
+        """
+            Reports a successful operation to the DegradationManager so the dependency
+            returns to the NORMAL level.
+
+            :param dependency_name: The dependency (operation or circuit breaker) name, or None.
+        """
+        if self._degradation_manager is not None and dependency_name is not None:
+            self._degradation_manager.report_recovery(dependency_name)
+
+        return
 
     def __repr__(self) -> str:
         return "ResiliencePipeline(agent={!r}, cb={}, deg={}, dl={}, hm={})".format(

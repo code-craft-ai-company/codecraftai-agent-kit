@@ -54,8 +54,8 @@ def test_property_24_file_io_round_trip(content):
     try:
         file_path = os.path.join(temp_dir, "roundtrip_test.txt")
 
-        write_tool = FileWriteTool()
-        read_tool = FileReadTool()
+        write_tool = FileWriteTool(root_directory=temp_dir)
+        read_tool = FileReadTool(root_directory=temp_dir)
 
         write_inputs = {
             "file_path": file_path,
@@ -118,7 +118,7 @@ def test_filereadtool_reads_known_content_from_temp_file():
         with open(file_path, mode="w", encoding="utf-8") as fh:
             fh.write(expected_content)
 
-        tool = FileReadTool()
+        tool = FileReadTool(root_directory=temp_dir)
 
         inputs = {
             "file_path": file_path,
@@ -144,7 +144,7 @@ def test_filereadtool_file_not_found_raises_tool_execution_error():
 
         **Validates: Requirements 9.3**
     """
-    tool = FileReadTool()
+    tool = FileReadTool(unrestricted_workspace=True)
 
     inputs = {
         "file_path": "/tmp/nonexistent_file_automationx_test_12345.txt",
@@ -192,7 +192,7 @@ def test_filereadtool_permission_error_raises_tool_execution_error():
         with open(file_path, mode="w", encoding="utf-8") as fh:
             fh.write("secret content")
 
-        tool = FileReadTool()
+        tool = FileReadTool(root_directory=temp_dir)
 
         inputs = {
             "file_path": file_path,

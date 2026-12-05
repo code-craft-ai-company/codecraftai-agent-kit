@@ -12,11 +12,11 @@
 """
 
 import json
-import os
 
 import yaml
 
 from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 class WorkflowConfiguration:
@@ -222,11 +222,7 @@ class WorkflowConfiguration:
 
             :returns: A WorkflowConfiguration instance.
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            base_dir = app_context.home_directory
-            resolved_path = os.path.join(base_dir, file_path)
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         with open(resolved_path, "r") as fh:
             json_str = fh.read()
@@ -250,11 +246,7 @@ class WorkflowConfiguration:
 
             :returns: A WorkflowConfiguration instance.
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            base_dir = app_context.home_directory
-            resolved_path = os.path.join(base_dir, file_path)
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         with open(resolved_path, "r") as fh:
             yaml_str = fh.read()

@@ -12,6 +12,7 @@
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 
@@ -781,12 +782,22 @@ class AzureMessagingService(MessagingService):
         :param configuration: An optional PlatformConfiguration.
         :param region: The Azure region string.
         :param servicebus_client: An optional pre-configured Azure Service Bus client.
+        :param servicebus_admin_client: An optional pre-configured Azure Service Bus
+            administration client (azure.servicebus.management.ServiceBusAdministrationClient),
+            used to create, delete and list queues.
+
+        Queue administration uses ServiceBusAdministrationClient, which the
+        ServiceBusClient does not provide (MYT-028). A received message is
+        completed with the ServiceBusReceivedMessage object and the receiver that
+        received it, so acknowledge_message must be called on the service instance
+        that returned the message from receive_messages.
     """
 
     def __init__(self, platform_type: PlatformType,
                  configuration: PlatformConfiguration = None,
                  region: str = None,
-                 servicebus_client=None) -> None:
+                 servicebus_client=None,
+                 servicebus_admin_client=None) -> None:
         super().__init__(
             service_name="azure-service-bus",
             platform_type=platform_type,
@@ -794,7 +805,84 @@ class AzureMessagingService(MessagingService):
         )
         self._region = region
         self._servicebus_client = servicebus_client
+        self._servicebus_admin_client = servicebus_admin_client
+        self._received_messages = {}
+        self._received_messages_lock = threading.Lock()
         return
+
+    def _resolve_credential_and_namespace(self):
+        """
+            Resolves the credential and the fully qualified namespace for the
+            Service Bus clients from the PlatformConfiguration and environment.
+
+            :returns: A tuple of (credential, namespace).
+        """
+        from azure.identity import DefaultAzureCredential
+
+        credential = None
+        if self._configuration is not None:
+            resolved = self._configuration.resolved_credentials
+            if len(resolved) > 0:
+                first_cred = list(resolved.values())[0]
+                credential = first_cred
+
+        if credential is None:
+            credential = DefaultAzureCredential()
+
+        namespace = None
+        if self._configuration is not None:
+            overrides = self._configuration.service_endpoint_overrides
+            if "service_bus" in overrides:
+                namespace = overrides["service_bus"]
+
+        if namespace is None:
+            namespace = os.environ.get(
+                "AZURE_SERVICEBUS_NAMESPACE",
+                ""
+            )
+
+        rtnval = (credential, namespace)
+        return rtnval
+
+    def _get_admin_client(self):
+        """
+            Returns the Azure Service Bus administration client, creating one if
+            not already provided.
+
+            :returns: A ServiceBusAdministrationClient.
+            :raises: MessagingError
+        """
+        if self._servicebus_admin_client is not None:
+            rtnval = self._servicebus_admin_client
+            return rtnval
+
+        try:
+            from azure.servicebus.management import ServiceBusAdministrationClient
+
+            credential, namespace = self._resolve_credential_and_namespace()
+
+            self._servicebus_admin_client = ServiceBusAdministrationClient(
+                fully_qualified_namespace=namespace,
+                credential=credential
+            )
+            rtnval = self._servicebus_admin_client
+
+        except Exception as exc:
+            err_msg_lines = [
+                "Failed to create Azure Service Bus administration client.",
+                "  Region: {!r}".format(self._region),
+                "  Error: {}".format(str(exc))
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            logger.warning("%s", err_msg)
+            raise MessagingError(
+                err_msg,
+                queue_name="",
+                cause=exc,
+                platform_type=PlatformType.AZURE
+            )
+
+        return rtnval
 
     def _get_client(self):
         """
@@ -809,30 +897,9 @@ class AzureMessagingService(MessagingService):
             return rtnval
 
         try:
-            from azure.identity import DefaultAzureCredential
             from azure.servicebus import ServiceBusClient
 
-            credential = None
-            if self._configuration is not None:
-                resolved = self._configuration.resolved_credentials
-                if len(resolved) > 0:
-                    first_cred = list(resolved.values())[0]
-                    credential = first_cred
-
-            if credential is None:
-                credential = DefaultAzureCredential()
-
-            namespace = None
-            if self._configuration is not None:
-                overrides = self._configuration.service_endpoint_overrides
-                if "service_bus" in overrides:
-                    namespace = overrides["service_bus"]
-
-            if namespace is None:
-                namespace = os.environ.get(
-                    "AZURE_SERVICEBUS_NAMESPACE",
-                    ""
-                )
+            credential, namespace = self._resolve_credential_and_namespace()
 
             self._servicebus_client = ServiceBusClient(
                 fully_qualified_namespace=namespace,
@@ -951,6 +1018,10 @@ class AzureMessagingService(MessagingService):
                 )
                 messages.append(message)
 
+                # complete_message needs the received message object and its receiver.
+                with self._received_messages_lock:
+                    self._received_messages[(queue_name, lock_token)] = (receiver, sb_msg)
+
             rtnval = messages
 
         except MessagingError:
@@ -983,9 +1054,18 @@ class AzureMessagingService(MessagingService):
             :raises: MessagingError
         """
         try:
-            client = self._get_client()
-            receiver = client.get_queue_receiver(queue_name=queue_name)
-            receiver.complete_message(receipt_handle)
+            with self._received_messages_lock:
+                received_entry = self._received_messages.pop((queue_name, receipt_handle), None)
+
+            if received_entry is None:
+                errmsg = (
+                    "No message with receipt handle {!r} was received from queue {!r} by this "
+                    "service; acknowledge a message on the service that received it."
+                ).format(receipt_handle, queue_name)
+                raise LookupError(errmsg)
+
+            receiver, received_message = received_entry
+            receiver.complete_message(received_message)
 
         except MessagingError:
             raise
@@ -1017,8 +1097,7 @@ class AzureMessagingService(MessagingService):
             :raises: MessagingError
         """
         try:
-            client = self._get_client()
-            admin = client.get_queue_admin()
+            admin = self._get_admin_client()
             admin.create_queue(queue_name)
 
         except MessagingError:
@@ -1050,8 +1129,7 @@ class AzureMessagingService(MessagingService):
             :raises: MessagingError
         """
         try:
-            client = self._get_client()
-            admin = client.get_queue_admin()
+            admin = self._get_admin_client()
             admin.delete_queue(queue_name)
 
         except MessagingError:
@@ -1082,8 +1160,7 @@ class AzureMessagingService(MessagingService):
             :raises: MessagingError
         """
         try:
-            client = self._get_client()
-            admin = client.get_queue_admin()
+            admin = self._get_admin_client()
             queues = admin.list_queues()
             rtnval = [getattr(q, "name", str(q)) for q in queues]
 
@@ -1148,11 +1225,14 @@ class AzurePlatformAdapter(PlatformAdapter):
         :param functions_client: An optional pre-configured Azure Functions client.
         :param blob_service_client: An optional pre-configured Azure Blob Service client.
         :param servicebus_client: An optional pre-configured Azure Service Bus client.
+        :param servicebus_admin_client: An optional pre-configured Azure Service Bus
+            administration client.
     """
 
     def __init__(self, configuration: PlatformConfiguration,
                  functions_client=None, blob_service_client=None,
-                 servicebus_client=None) -> None:
+                 servicebus_client=None,
+                 servicebus_admin_client=None) -> None:
         super().__init__(configuration=configuration)
         self._region = self._resolve_region()
         self._compute_service = AzureComputeService(
@@ -1171,7 +1251,8 @@ class AzurePlatformAdapter(PlatformAdapter):
             platform_type=PlatformType.AZURE,
             configuration=configuration,
             region=self._region,
-            servicebus_client=servicebus_client
+            servicebus_client=servicebus_client,
+            servicebus_admin_client=servicebus_admin_client
         )
         return
 

@@ -328,7 +328,7 @@ The Workflow & Orchestration feature extends the `codecraftai-agent-kit` SDK wit
 1. THE WorkflowRegistry SHALL support registration of a WorkflowDefinition instance using a composite key of workflow name and version.
 2. IF a WorkflowDefinition with a duplicate name and version is registered, THEN THE WorkflowRegistry SHALL raise a SemanticError that includes the duplicate workflow name and version.
 3. THE WorkflowRegistry SHALL support deregistration of a WorkflowDefinition by name and version.
-4. THE WorkflowRegistry SHALL support lookup of a registered WorkflowDefinition by name and optional version, returning the latest version when no version is specified.
+4. THE WorkflowRegistry SHALL support lookup of a registered WorkflowDefinition by name and optional version, returning the latest version when no version is specified, in the same semantic version order as the PromptTemplateRegistry (1.10.0 is later than 1.9.0).
 5. THE WorkflowRegistry SHALL support enumeration of all registered WorkflowDefinition instances as a list.
 6. THE WorkflowRegistry SHALL expose a read-only property for the count of currently registered workflows.
 7. THE WorkflowRegistry SHALL provide a has_workflow method that accepts a workflow name and optional version and returns a boolean indicating whether a matching WorkflowDefinition is registered.

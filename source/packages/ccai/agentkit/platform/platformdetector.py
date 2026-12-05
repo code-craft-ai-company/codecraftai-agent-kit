@@ -11,7 +11,6 @@
 import logging
 import os
 
-from ccai.agentkit.platform.errors import PlatformDetectionError
 from ccai.agentkit.platform.platformtype import PlatformType
 
 
@@ -23,11 +22,17 @@ class PlatformDetector:
         Inspects the runtime environment to determine which platform the agent
         is running on. Checks environment variables and optional configuration
         hints to return a PlatformType value.
+
+        Only variables that the cloud runtimes inject are indicators; variables
+        that developer workstations and CLIs set as well (AWS_REGION,
+        GOOGLE_CLOUD_PROJECT, ...) are not (MYT-853). When indicators of more
+        than one cloud are present, LOCAL is returned and a warning is logged;
+        pass a configuration hint to select the platform explicitly.
     """
 
-    AWS_ENV_VARS = ("AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV", "AWS_REGION")
-    AZURE_ENV_VARS = ("AZURE_FUNCTIONS_ENVIRONMENT", "WEBSITE_SITE_NAME", "AZURE_REGION")
-    GCP_ENV_VARS = ("GOOGLE_CLOUD_PROJECT", "FUNCTION_NAME", "GCP_REGION")
+    AWS_ENV_VARS = ("AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV")
+    AZURE_ENV_VARS = ("FUNCTIONS_WORKER_RUNTIME", "WEBSITE_INSTANCE_ID")
+    GCP_ENV_VARS = ("K_SERVICE", "FUNCTION_TARGET")
 
     def __init__(self) -> None:
         self._last_detected = None
@@ -43,8 +48,8 @@ class PlatformDetector:
             :param configuration: Optional PlatformConfiguration hint that
                 overrides environment detection.
 
-            :returns: The detected PlatformType value.
-            :raises: PlatformDetectionError
+            :returns: The detected PlatformType value; LOCAL when no cloud runtime,
+                or the runtimes of more than one cloud, are indicated.
         """
         if configuration is not None and configuration.platform_type is not None:
             detected = configuration.platform_type
@@ -72,14 +77,13 @@ class PlatformDetector:
             indicators["gcp"] = gcp_found
 
         if len(detected_platforms) > 1:
-            err_msg_lines = [
-                "Multiple cloud platforms detected simultaneously.",
-                "Conflicting indicators: {}".format(indicators)
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise PlatformDetectionError(err_msg)
-
-        if len(detected_platforms) == 1:
+            logger.warning(
+                "Runtime indicators of more than one cloud platform are present: %s. "
+                "Using LOCAL; pass a PlatformConfiguration with platform_type to select "
+                "the platform explicitly.", indicators
+            )
+            detected = PlatformType.LOCAL
+        elif len(detected_platforms) == 1:
             detected = detected_platforms[0]
         else:
             detected = PlatformType.LOCAL

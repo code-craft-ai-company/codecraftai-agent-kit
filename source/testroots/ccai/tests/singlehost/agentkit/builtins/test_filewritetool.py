@@ -33,7 +33,7 @@ def test_filewritetool_writes_content_to_temp_file():
 
     try:
         file_path = os.path.join(temp_dir, "write_test.txt")
-        tool = FileWriteTool()
+        tool = FileWriteTool(root_directory=temp_dir)
 
         inputs = {
             "file_path": file_path,
@@ -71,7 +71,7 @@ def test_filewritetool_bytes_written_matches_expected():
 
     try:
         file_path = os.path.join(temp_dir, "bytes_test.txt")
-        tool = FileWriteTool()
+        tool = FileWriteTool(root_directory=temp_dir)
 
         content = "café résumé"
         expected_bytes = len(content.encode("utf-8"))
@@ -113,7 +113,7 @@ def test_filewritetool_permission_error_raises_tool_execution_error():
         os.chmod(file_path, 0o444)
         os.chmod(temp_dir, 0o555)
 
-        tool = FileWriteTool()
+        tool = FileWriteTool(root_directory=temp_dir)
 
         inputs = {
             "file_path": file_path,

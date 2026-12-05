@@ -7,11 +7,32 @@
     when embeddings are available.
 """
 
+import json
 import math
 
 from ccai.agentkit.memoryentry import MemoryEntry
 from ccai.agentkit.memoryquery import MemoryQuery
 from ccai.agentkit.memoryqueryresult import MemoryQueryResult
+
+
+def _metadata_index_key(key, value) -> tuple:
+    """
+        Returns the metadata index key for a metadata key and value. A value that
+        cannot be a dictionary key (a list or dictionary) is indexed by its
+        canonical JSON text, so it can be stored and searched (MYT-309).
+
+        :param key: The metadata key.
+        :param value: The metadata value.
+
+        :returns: The index key tuple.
+    """
+    try:
+        hash(value)
+        rtnval = (key, value)
+    except TypeError:
+        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), default=repr)
+        rtnval = (key, ("__unhashable_json__", canonical))
+    return rtnval
 
 
 class MemoryIndex:
@@ -45,7 +66,7 @@ class MemoryIndex:
             self._tag_index[tag].add(entry.identifier)
 
         for key in entry.metadata:
-            compound_key = (key, entry.metadata[key])
+            compound_key = _metadata_index_key(key, entry.metadata[key])
             if compound_key not in self._metadata_index:
                 self._metadata_index[compound_key] = set()
             self._metadata_index[compound_key].add(entry.identifier)
@@ -69,7 +90,7 @@ class MemoryIndex:
                 self._tag_index[tag].discard(identifier)
 
         for key in entry.metadata:
-            compound_key = (key, entry.metadata[key])
+            compound_key = _metadata_index_key(key, entry.metadata[key])
             if compound_key in self._metadata_index:
                 self._metadata_index[compound_key].discard(identifier)
 
@@ -117,7 +138,8 @@ class MemoryIndex:
         rtnval = len(self._entries)
         return rtnval
 
-    def search(self, query: MemoryQuery, query_embedding: list = None) -> MemoryQueryResult:
+    def search(self, query: MemoryQuery, query_embedding: list = None,
+               reference_time=None) -> MemoryQueryResult:
         """
             Executes a search against the index using the given query.
             Applies tag, metadata, scope, and time range filters, then
@@ -125,6 +147,8 @@ class MemoryIndex:
 
             :param query: The MemoryQuery with filter criteria.
             :param query_embedding: Optional embedding vector for semantic search.
+            :param reference_time: Optional time; entries expired at that time are
+                not returned.
 
             :returns: A MemoryQueryResult with matching entries and scores.
         """
@@ -140,7 +164,7 @@ class MemoryIndex:
 
         if query.metadata is not None and len(query.metadata) > 0:
             for key, value in query.metadata.items():
-                compound_key = (key, value)
+                compound_key = _metadata_index_key(key, value)
                 if compound_key in self._metadata_index:
                     candidate_ids = candidate_ids.intersection(self._metadata_index[compound_key])
                 else:
@@ -154,6 +178,13 @@ class MemoryIndex:
                 if entry.scope == query.scope:
                     filtered.add(cid)
             candidate_ids = filtered
+
+        if reference_time is not None:
+            # Expired entries are not returned (MYT-310).
+            candidate_ids = set(
+                cid for cid in candidate_ids
+                if not self._entries[cid].is_expired(reference_time=reference_time)
+            )
 
         if query.start_time is not None or query.end_time is not None:
             filtered = set()

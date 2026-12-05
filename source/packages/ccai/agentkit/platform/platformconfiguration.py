@@ -25,6 +25,7 @@ import yaml
 
 from ccai.agentkit.errors import ConfigurationError
 from ccai.agentkit.platform.platformtype import PlatformType
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 logger = logging.getLogger("ccai.agentkit.platform.configuration")
@@ -236,15 +237,22 @@ class PlatformConfiguration:
                 raise ConfigurationError(err_msg)
 
         platform_type_str = data["platform_type"]
-        try:
-            platform_type = PlatformType.from_string(platform_type_str)
-        except Exception as exc:
+
+        # Validate the configured value here so a bad value is reported as the
+        # ConfigurationError it is; PlatformType.from_string raises SemanticError,
+        # which must never be translated.
+        valid_values = [member.value for member in PlatformType]
+        is_valid_value = isinstance(platform_type_str, str) and platform_type_str.strip().lower() in valid_values
+        if not is_valid_value:
             err_msg_lines = [
                 "Invalid platform_type value in configuration."
             ]
             err_msg_lines.append("  Value: {!r}".format(platform_type_str))
+            err_msg_lines.append("  Valid platform types: {}".format(valid_values))
             err_msg = os.linesep.join(err_msg_lines)
-            raise ConfigurationError(err_msg, cause=exc)
+            raise ConfigurationError(err_msg)
+
+        platform_type = PlatformType.from_string(platform_type_str)
 
         region = data.get("region", None)
         credential_references = data.get("credential_references", None)
@@ -318,14 +326,7 @@ class PlatformConfiguration:
             :returns: A PlatformConfiguration instance.
             :raises: ConfigurationError
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            try:
-                base_dir = app_context.directory
-                resolved_path = os.path.join(base_dir, file_path)
-            except Exception:
-                resolved_path = file_path
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         try:
             with open(resolved_path, "r") as file_handle:
@@ -358,14 +359,7 @@ class PlatformConfiguration:
             :returns: A PlatformConfiguration instance.
             :raises: ConfigurationError
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            try:
-                base_dir = app_context.directory
-                resolved_path = os.path.join(base_dir, file_path)
-            except Exception:
-                resolved_path = file_path
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         try:
             with open(resolved_path, "r") as file_handle:

@@ -46,9 +46,8 @@ def _create_http_configuration(tls=False, path=None, headers=None,
     """
         Creates a TransportConfiguration for HTTP transport tests.
     """
-    options = {}
-    if tls:
-        options["tls"] = True
+    # TLS is the default since MYT-204, so a cleartext test endpoint opts out.
+    options = {"tls": tls}
 
     cfg = TransportConfiguration(
         protocol_type="http",
@@ -67,9 +66,8 @@ def _create_ws_configuration(tls=False, path=None):
     """
         Creates a TransportConfiguration for WebSocket transport tests.
     """
-    options = {}
-    if tls:
-        options["tls"] = True
+    # TLS is the default since MYT-204, so a cleartext test endpoint opts out.
+    options = {"tls": tls}
 
     cfg = TransportConfiguration(
         protocol_type="websocket",
@@ -85,9 +83,8 @@ def _create_grpc_configuration(tls=False, credential_references=None):
     """
         Creates a TransportConfiguration for gRPC transport tests.
     """
-    options = {}
-    if tls:
-        options["tls"] = True
+    # TLS is the default since MYT-204, so a cleartext test endpoint opts out.
+    options = {"tls": tls}
 
     cfg = TransportConfiguration(
         protocol_type="grpc",
@@ -259,7 +256,9 @@ def test_http_transport_connect_with_auth_credential():
     """
         Verify HttpTransport connect resolves authorization credential.
     """
+    # Credentials are only sent over TLS since MYT-204.
     cfg = _create_http_configuration(
+        tls=True,
         credential_references={"authorization": "Bearer test-token"},
     )
     transport = HttpTransport(name="http-test", configuration=cfg)

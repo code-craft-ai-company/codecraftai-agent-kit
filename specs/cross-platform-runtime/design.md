@@ -277,9 +277,9 @@ class PlatformDetector:
         hints to return a PlatformType value.
     """
 
-    AWS_ENV_VARS = ("AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV", "AWS_REGION")
-    AZURE_ENV_VARS = ("AZURE_FUNCTIONS_ENVIRONMENT", "WEBSITE_SITE_NAME", "AZURE_REGION")
-    GCP_ENV_VARS = ("GOOGLE_CLOUD_PROJECT", "FUNCTION_NAME", "GCP_REGION")
+    AWS_ENV_VARS = ("AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV")
+    AZURE_ENV_VARS = ("FUNCTIONS_WORKER_RUNTIME", "WEBSITE_INSTANCE_ID")
+    GCP_ENV_VARS = ("K_SERVICE", "FUNCTION_TARGET")
 
     def __init__(self):
         self._last_detected: PlatformType = None
@@ -2334,9 +2334,9 @@ Logging levels:
 
 | Platform | Environment Variables Checked |
 |---|---|
-| AWS | `AWS_LAMBDA_FUNCTION_NAME`, `AWS_EXECUTION_ENV`, `AWS_REGION` |
-| Azure | `AZURE_FUNCTIONS_ENVIRONMENT`, `WEBSITE_SITE_NAME`, `AZURE_REGION` |
-| GCP | `GOOGLE_CLOUD_PROJECT`, `FUNCTION_NAME`, `GCP_REGION` |
+| AWS | `AWS_LAMBDA_FUNCTION_NAME`, `AWS_EXECUTION_ENV` |
+| Azure | `FUNCTIONS_WORKER_RUNTIME`, `WEBSITE_INSTANCE_ID` |
+| GCP | `K_SERVICE`, `FUNCTION_TARGET` |
 | LOCAL | Default when no cloud variables detected |
 
 ### Cloud Adapter Region Fallback
@@ -2357,7 +2357,7 @@ Base exception for all platform operation failures. Includes a descriptive messa
 
 ### PlatformDetectionError
 Raised when the `PlatformDetector` cannot determine the current platform:
-- Multiple cloud platform environments detected simultaneously (includes conflicting indicators)
+- (No longer raised by PlatformDetector: indicators of several clouds give LOCAL with a WARNING, MYT-853)
 
 ### StorageError
 Raised when a `StorageService` operation fails:

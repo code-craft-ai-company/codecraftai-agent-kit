@@ -10,6 +10,7 @@ from ccai.agentkit.deadletterentry import DeadLetterEntry
 from ccai.agentkit.deadletterquery import DeadLetterQuery
 from ccai.agentkit.deadletterquery import DeadLetterQueryResult
 from ccai.agentkit.deadletterstore import DeadLetterStore
+from ccai.agentkit.identifierfilename import identifier_json_filename
 from ccai.agentkit.resilienceerrors import ResilienceError
 
 
@@ -109,4 +110,5 @@ class FileDeadLetterStore(DeadLetterStore):
             raise ResilienceError("Failed to count dead letter entries: {}".format(str(exc)), cause=exc)
 
     def _entry_path(self, identifier: str) -> str:
-        return os.path.join(self._directory, "{}.json".format(identifier))
+        # The identifier must be a safe file name (MYT-659).
+        return os.path.join(self._directory, identifier_json_filename(identifier))

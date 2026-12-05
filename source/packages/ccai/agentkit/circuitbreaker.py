@@ -33,6 +33,7 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._half_open_attempt_count = 0
+        self._half_open_window_start = None
         self._open_timestamp = None
         self._events = []
         self._lock = threading.Lock()
@@ -110,6 +111,7 @@ class CircuitBreaker:
                 if elapsed >= timeout:
                     self._transition_to(CircuitBreakerState.HALF_OPEN, "open state timeout elapsed")
                     self._half_open_attempt_count = 0
+                    self._half_open_window_start = time.monotonic()
                     self._success_count = 0
                     current_state = CircuitBreakerState.HALF_OPEN
                 else:
@@ -118,15 +120,26 @@ class CircuitBreaker:
 
             if current_state == CircuitBreakerState.HALF_OPEN:
                 if self._half_open_attempt_count >= self._configuration.half_open_max_attempts:
-                    time_remaining = self._configuration.open_state_timeout
-                    raise CircuitBreakerOpenError(self._name, self._name, time_remaining)
+                    # The probes of this half-open window are used up without reaching the
+                    # success threshold.  Once another open_state_timeout has passed, allow a
+                    # new window of probes so the breaker cannot stay HALF_OPEN forever
+                    # (for example when half_open_max_attempts < success_threshold).
+                    timeout = self._configuration.open_state_timeout
+                    window_elapsed = time.monotonic() - self._half_open_window_start
+                    if window_elapsed >= timeout:
+                        self._half_open_attempt_count = 0
+                        self._half_open_window_start = time.monotonic()
+                    else:
+                        time_remaining = timeout - window_elapsed
+                        raise CircuitBreakerOpenError(self._name, self._name, time_remaining)
 
                 self._half_open_attempt_count += 1
 
         try:
             result = callable_op(*args, **kwargs)
         except Exception as exc:
-            self._on_failure(current_state)
+            if self._is_monitored_exception(exc):
+                self._on_failure(current_state)
             raise
         else:
             self._on_success(current_state)
@@ -146,8 +159,28 @@ class CircuitBreaker:
                     self._failure_count = 0
                     self._success_count = 0
             elif state == CircuitBreakerState.CLOSED:
+                # failure_threshold counts consecutive failures: a success in the
+                # CLOSED state resets the failure count.
                 self._success_count += 1
+                self._failure_count = 0
         return
+
+    def _is_monitored_exception(self, exc: Exception) -> bool:
+        """
+            Determines whether an exception counts as a failure of the protected service.
+            With no monitored_exception_types configured, every exception counts.
+
+            :param exc: The exception raised by the operation.
+
+            :returns: True when the exception counts as a failure.
+        """
+        monitored_types = self._configuration.monitored_exception_types
+
+        is_monitored = True
+        if len(monitored_types) > 0:
+            is_monitored = isinstance(exc, tuple(monitored_types))
+
+        return is_monitored
 
     def _on_failure(self, state: CircuitBreakerState) -> None:
         """
@@ -201,6 +234,7 @@ class CircuitBreaker:
             self._failure_count = 0
             self._success_count = 0
             self._half_open_attempt_count = 0
+            self._half_open_window_start = None
             self._open_timestamp = None
             self._events = []
         return

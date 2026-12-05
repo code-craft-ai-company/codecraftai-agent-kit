@@ -17,6 +17,7 @@ import yaml
 
 from ccai.agentkit.platform.deployment.deploymentdescriptor import DeploymentDescriptor
 from ccai.agentkit.platform.errors import DeploymentDescriptorError
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 logger = logging.getLogger("ccai.agentkit.platform.deployment")
@@ -156,14 +157,7 @@ class DeploymentDescriptorParser:
 
             :returns: The resolved absolute file path.
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            try:
-                base_dir = app_context.directory
-                resolved_path = os.path.join(base_dir, file_path)
-            except Exception:
-                resolved_path = file_path
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         rtnval = resolved_path
         return rtnval

@@ -35,13 +35,28 @@ class StructuredLogger:
             the correlation identifier for log entries.
     """
 
-    def __init__(self, agent_id: str, correlation_context: CorrelationContext) -> None:
+    LEVEL_ORDER = ("debug", "info", "warning", "error", "critical")
+
+    def __init__(self, agent_id: str, correlation_context: CorrelationContext,
+                 export_level: str = "debug") -> None:
 
         self._agent_id = agent_id
         self._correlation_context = correlation_context
         self._logger_name = "ccai.agentkit.observability"
         self._logger = logging.getLogger(self._logger_name)
+        self._export_level = export_level
+        self._exporters = []
 
+        return
+
+    def register_exporter(self, exporter) -> None:
+        """
+            Registers a LogExporter that receives every entry at or above the
+            export level.
+
+            :param exporter: The LogExporter instance to register.
+        """
+        self._exporters.append(exporter)
         return
 
     @property
@@ -76,6 +91,7 @@ class StructuredLogger:
         """
         entry = self._create_entry(level="debug", message=message, metadata=metadata)
         self._logger.debug(message)
+        self._export_entry(entry)
         return entry
 
     def info(self, message: str, **metadata) -> StructuredLogEntry:
@@ -91,6 +107,7 @@ class StructuredLogger:
         """
         entry = self._create_entry(level="info", message=message, metadata=metadata)
         self._logger.info(message)
+        self._export_entry(entry)
         return entry
 
     def warning(self, message: str, **metadata) -> StructuredLogEntry:
@@ -106,6 +123,7 @@ class StructuredLogger:
         """
         entry = self._create_entry(level="warning", message=message, metadata=metadata)
         self._logger.warning(message)
+        self._export_entry(entry)
         return entry
 
     def error(self, message: str, **metadata) -> StructuredLogEntry:
@@ -121,6 +139,7 @@ class StructuredLogger:
         """
         entry = self._create_entry(level="error", message=message, metadata=metadata)
         self._logger.error(message)
+        self._export_entry(entry)
         return entry
 
     def critical(self, message: str, **metadata) -> StructuredLogEntry:
@@ -136,7 +155,25 @@ class StructuredLogger:
         """
         entry = self._create_entry(level="critical", message=message, metadata=metadata)
         self._logger.critical(message)
+        self._export_entry(entry)
         return entry
+
+    def _export_entry(self, entry: StructuredLogEntry) -> None:
+        """
+            Hands the entry to every registered LogExporter when its level is at or
+            above the export level.
+
+            :param entry: The StructuredLogEntry to export.
+        """
+        if len(self._exporters) > 0:
+            entry_rank = self.LEVEL_ORDER.index(entry.level)
+            export_rank = self.LEVEL_ORDER.index(self._export_level)
+
+            if entry_rank >= export_rank:
+                for exporter in self._exporters:
+                    exporter.export(entry)
+
+        return
 
     def _create_entry(self, level: str, message: str, metadata: dict) -> StructuredLogEntry:
         """

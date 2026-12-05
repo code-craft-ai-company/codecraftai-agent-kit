@@ -470,37 +470,51 @@ def test_list_all_returns_empty_list_when_no_plugins():
 # ---- Lifecycle Hook Exception Tests ----
 
 
-def test_on_load_hook_exception_is_logged_and_status_still_transitions():
+def test_on_load_hook_exception_marks_plugin_failed_and_raises():
     """
-        Verify that an exception in the on_load hook is logged at WARNING
-        and the plugin status still transitions to LOADED.
+        Verify that an exception in the on_load hook transitions the plugin
+        to FAILED and raises PluginLoadError chained to the hook's exception.
     """
     manager = PluginManager(agent_identifier="agent-001")
     descriptor = _create_descriptor(name="plugin-a")
     hook = TestPluginHook()
-    hook.on_load_error = RuntimeError("load hook failed")
-    manager.load_plugin(descriptor, hook=hook)
+    hook_error = RuntimeError("load hook failed")
+    hook.on_load_error = hook_error
+    raised = None
+    try:
+        manager.load_plugin(descriptor, hook=hook)
+    except PluginLoadError as load_err:
+        raised = load_err
+    assert raised is not None, "load_plugin should raise PluginLoadError when on_load fails"
+    assert raised.__cause__ is hook_error, "PluginLoadError should chain the on_load exception"
     loaded = manager.get_plugin("plugin-a")
-    assert loaded.status is PluginStatus.LOADED, \
-        "plugin status should still transition to LOADED despite hook exception"
+    assert loaded.status is PluginStatus.FAILED, \
+        "plugin status should be FAILED after the on_load hook fails"
     assert "on_load" in hook.calls, "on_load hook should have been called"
     return
 
 
-def test_on_activate_hook_exception_is_logged_and_status_still_transitions():
+def test_on_activate_hook_exception_marks_plugin_failed_and_raises():
     """
-        Verify that an exception in the on_activate hook is logged at WARNING
-        and the plugin status still transitions to ACTIVE.
+        Verify that an exception in the on_activate hook transitions the plugin
+        to FAILED and raises PluginLoadError chained to the hook's exception.
     """
     manager = PluginManager(agent_identifier="agent-001")
     descriptor = _create_descriptor(name="plugin-a")
     hook = TestPluginHook()
-    hook.on_activate_error = RuntimeError("activate hook failed")
+    hook_error = RuntimeError("activate hook failed")
+    hook.on_activate_error = hook_error
     manager.load_plugin(descriptor, hook=hook)
-    manager.activate_plugin("plugin-a")
+    raised = None
+    try:
+        manager.activate_plugin("plugin-a")
+    except PluginLoadError as load_err:
+        raised = load_err
+    assert raised is not None, "activate_plugin should raise PluginLoadError when on_activate fails"
+    assert raised.__cause__ is hook_error, "PluginLoadError should chain the on_activate exception"
     activated = manager.get_plugin("plugin-a")
-    assert activated.status is PluginStatus.ACTIVE, \
-        "plugin status should still transition to ACTIVE despite hook exception"
+    assert activated.status is PluginStatus.FAILED, \
+        "plugin status should be FAILED after the on_activate hook fails"
     assert "on_activate" in hook.calls, "on_activate hook should have been called"
     return
 

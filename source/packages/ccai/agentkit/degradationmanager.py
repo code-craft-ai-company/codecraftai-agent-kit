@@ -81,13 +81,20 @@ class DegradationManager:
         self._dependency_levels.pop(dependency_name, None)
         return
 
-    def report_failure(self, dependency_name: str, exception: Exception) -> None:
+    def report_failure(self, dependency_name: str, exception: Exception):
         """
             Reports a failure for a dependency, potentially changing its
-            degradation level.
+            degradation level, and applies the dependency's DegradationPolicy.
+
+            When a policy is registered for the dependency and the dependency's level has
+            reached the policy's activation level, the policy's strategy is asked for a
+            fallback (``strategy.degrade``); when the strategy returns None, the policy's
+            fallback_value is used.
 
             :param dependency_name: The dependency that failed.
             :param exception: The exception that occurred.
+
+            :returns: The fallback value, or None when no policy applies.
         """
         previous_level = self._dependency_levels.get(dependency_name, DegradationLevel.NORMAL)
 
@@ -115,7 +122,37 @@ class DegradationManager:
             )
 
             self._notify_listeners(event)
-        return
+
+        rtnval = self._apply_policy(dependency_name, exception)
+        return rtnval
+
+    def _apply_policy(self, dependency_name: str, exception: Exception):
+        """
+            Asks the dependency's DegradationPolicy for a fallback once the dependency's
+            level has reached the policy's activation level.
+
+            :param dependency_name: The dependency that failed.
+            :param exception: The exception that occurred.
+
+            :returns: The fallback value, or None when no policy applies.
+        """
+        rtnval = None
+
+        policy = self._policies.get(dependency_name)
+        if policy is not None:
+            level_order = {
+                DegradationLevel.NORMAL: 0,
+                DegradationLevel.DEGRADED: 1,
+                DegradationLevel.CRITICAL: 2
+            }
+            current_level = self._dependency_levels.get(dependency_name, DegradationLevel.NORMAL)
+
+            if level_order[current_level] >= level_order[policy.activation_level]:
+                rtnval = policy.strategy.degrade(dependency_name, exception)
+                if rtnval is None:
+                    rtnval = policy.fallback_value
+
+        return rtnval
 
     def report_recovery(self, dependency_name: str) -> None:
         """

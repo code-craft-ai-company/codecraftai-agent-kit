@@ -18,6 +18,7 @@ from typing import Optional
 import yaml
 
 from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 class AgentConfiguration:
@@ -393,14 +394,7 @@ class AgentConfiguration:
             :returns: An AgentConfiguration instance.
             :raises: ConfigurationError
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            try:
-                base_dir = app_context.directory
-                resolved_path = os.path.join(base_dir, file_path)
-            except Exception:
-                resolved_path = file_path
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         try:
             with open(resolved_path, "r") as file_handle:
@@ -456,14 +450,7 @@ class AgentConfiguration:
             :returns: An AgentConfiguration instance.
             :raises: ConfigurationError
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            try:
-                base_dir = app_context.directory
-                resolved_path = os.path.join(base_dir, file_path)
-            except Exception:
-                resolved_path = file_path
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         try:
             with open(resolved_path, "r") as file_handle:

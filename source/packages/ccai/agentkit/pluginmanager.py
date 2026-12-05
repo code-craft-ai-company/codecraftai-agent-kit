@@ -123,6 +123,9 @@ class PluginManager:
                     "Plugin '%s' on_load hook raised an exception for agent '%s': %s",
                     plugin_name, self._agent_identifier, str(err)
                 )
+                self._mark_plugin_failed(plugin_name, descriptor, hook)
+                errmsg = "The on_load hook raised {}: {}".format(type(err).__name__, err)
+                raise PluginLoadError(plugin_name=plugin_name, message=errmsg, cause=err) from err
 
         loaded_descriptor = PluginDescriptor(
             name=descriptor.name,
@@ -209,6 +212,9 @@ class PluginManager:
                     "Plugin '%s' on_activate hook raised an exception for agent '%s': %s",
                     plugin_name, self._agent_identifier, str(err)
                 )
+                self._mark_plugin_failed(plugin_name, descriptor, hook)
+                errmsg = "The on_activate hook raised {}: {}".format(type(err).__name__, err)
+                raise PluginLoadError(plugin_name=plugin_name, message=errmsg, cause=err) from err
 
         active_descriptor = PluginDescriptor(
             name=descriptor.name,
@@ -229,6 +235,32 @@ class PluginManager:
             "Plugin '%s' activated for agent '%s'",
             plugin_name, self._agent_identifier
         )
+        return
+
+    def _mark_plugin_failed(self, plugin_name: str, descriptor: PluginDescriptor,
+                            hook: PluginLifecycleHook) -> None:
+        """
+            Stores the plugin with the FAILED status.
+
+            :param plugin_name: Name of the plugin.
+            :param descriptor: The plugin's current descriptor.
+            :param hook: The plugin's lifecycle hook, or None.
+        """
+        failed_descriptor = PluginDescriptor(
+            name=descriptor.name,
+            version=descriptor.version,
+            description=descriptor.description,
+            author=descriptor.author,
+            extension_points=descriptor.extension_points,
+            dependencies=descriptor.dependencies,
+            status=PluginStatus.FAILED
+        )
+
+        self._plugins[plugin_name] = {
+            "descriptor": failed_descriptor,
+            "hook": hook
+        }
+
         return
 
     def deactivate_plugin(self, plugin_name: str) -> None:

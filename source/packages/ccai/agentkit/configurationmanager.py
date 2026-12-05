@@ -22,6 +22,7 @@ from ccai.agentkit.configurationerrors import ConfigurationValidationError
 from ccai.agentkit.configurationlayer import ConfigurationLayer
 from ccai.agentkit.configurationlayersource import ConfigurationLayerSource
 from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.errors import SemanticError
 
 try:
     import yaml
@@ -35,6 +36,8 @@ PRIORITY_FILE = 100
 PRIORITY_ENVIRONMENT = 200
 PRIORITY_RUNTIME = 300
 PRIORITY_OVERRIDE = 400
+
+ENVIRONMENT_NESTING_SEPARATOR = "__"
 
 
 class ConfigurationManager:
@@ -226,11 +229,13 @@ class ConfigurationManager:
             raise ConfigurationError(errmsg)
 
         layer_name = os.path.basename(file_path)
+        source_path = os.path.abspath(file_path)
         layer = ConfigurationLayer(
             name=layer_name,
             priority=PRIORITY_FILE,
             source=ConfigurationLayerSource.FILE,
-            configuration=data
+            configuration=data,
+            source_path=source_path
         )
 
         old_merged = copy.deepcopy(self._merged_configuration)
@@ -243,29 +248,29 @@ class ConfigurationManager:
     def load_from_environment(self, prefix: str = None) -> None:
         """
             Loads configuration from environment variables as an ENVIRONMENT layer.
-            Strips the prefix and converts underscores to dots for field paths.
 
-            :param prefix: Optional prefix to filter environment variables.
+            Only variables that start with the prefix are read.  The prefix is stripped,
+            the rest is lower-cased, and a double underscore (``__``) separates nesting
+            levels; a single underscore is kept as part of the key.  For example, with the
+            prefix ``MYAPP_``, ``MYAPP_LOG_LEVEL`` sets ``log_level`` and
+            ``MYAPP_LLM__MAX_TOKENS`` sets ``llm.max_tokens``.
+
+            :param prefix: The prefix that selects the environment variables; required and
+                           must not be empty, so the whole process environment (and any
+                           secret in it) is never imported into the configuration.
+
+            :raises SemanticError: If the prefix is missing or empty.
         """
-        env_config = {}
+        if prefix is None or len(prefix) == 0:
+            errmsg = (
+                "ConfigurationManager.load_from_environment requires a non-empty prefix; "
+                "without one the whole process environment would become configuration."
+            )
+            raise SemanticError(errmsg)
 
-        for env_key, env_value in os.environ.items():
-            if prefix is not None:
-                if env_key.startswith(prefix) is False:
-                    continue
+        env_config = self._read_environment_configuration(prefix)
 
-                stripped_key = env_key[len(prefix):]
-            else:
-                stripped_key = env_key
-
-            field_path = stripped_key.replace("_", ".").lower()
-
-            if len(field_path) > 0:
-                self._set_nested_value(env_config, field_path, env_value)
-
-        layer_name = "environment"
-        if prefix is not None:
-            layer_name = "environment-{}".format(prefix)
+        layer_name = "environment-{}".format(prefix)
 
         layer = ConfigurationLayer(
             name=layer_name,
@@ -301,8 +306,19 @@ class ConfigurationManager:
             else:
                 reloaded_layers.append(layer)
 
+        # Validate the reloaded configuration before it replaces the current one, so a
+        # schema-invalid edit raises ConfigurationValidationError and leaves the previous
+        # configuration in place.
+        previous_layers = self._layers
         self._layers = reloaded_layers
         self._merge_layers()
+        try:
+            self._validate_if_schema_present()
+        except ConfigurationValidationError:
+            self._layers = previous_layers
+            self._merged_configuration = old_merged
+            raise
+
         self._detect_and_notify_changes(old_merged, self._merged_configuration, ConfigurationLayerSource.RUNTIME)
 
         self._logger.info("Configuration reload complete for agent '%s'", self._agent_identifier)
@@ -589,28 +605,27 @@ class ConfigurationManager:
 
             :returns: A new ConfigurationLayer with the re-read configuration.
         """
-        file_path = layer.name
+        file_path = layer.source_path
+        if file_path is None:
+            file_path = layer.name
+
         file_extension = os.path.splitext(file_path)[1].lower()
 
-        try:
-            if file_extension == ".json":
-                data = self._load_json_file(file_path)
-            elif file_extension in (".yaml", ".yml"):
-                data = self._load_yaml_file(file_path)
-            else:
-                data = layer.configuration
-        except ConfigurationError:
-            self._logger.warning(
-                "Failed to reload file layer '%s' for agent '%s', retaining previous configuration",
-                layer.name, self._agent_identifier
-            )
+        # A file that no longer parses raises ConfigurationError; it is not caught here
+        # (coding standard rule 6): the application decides what a broken edit means.
+        if file_extension == ".json":
+            data = self._load_json_file(file_path)
+        elif file_extension in (".yaml", ".yml"):
+            data = self._load_yaml_file(file_path)
+        else:
             data = layer.configuration
 
         reloaded_layer = ConfigurationLayer(
             name=layer.name,
             priority=layer.priority,
             source=layer.source,
-            configuration=data
+            configuration=data,
+            source_path=layer.source_path
         )
         return reloaded_layer
 
@@ -628,21 +643,12 @@ class ConfigurationManager:
         if layer_name.startswith("environment-"):
             prefix = layer_name[len("environment-"):]
 
-        env_config = {}
+        if prefix is None or len(prefix) == 0:
+            # Only layers created by load_from_environment(prefix) are re-read; an
+            # environment layer without a prefix is kept as it is.
+            return layer
 
-        for env_key, env_value in os.environ.items():
-            if prefix is not None:
-                if env_key.startswith(prefix) is False:
-                    continue
-
-                stripped_key = env_key[len(prefix):]
-            else:
-                stripped_key = env_key
-
-            field_path = stripped_key.replace("_", ".").lower()
-
-            if len(field_path) > 0:
-                self._set_nested_value(env_config, field_path, env_value)
+        env_config = self._read_environment_configuration(prefix)
 
         reloaded_layer = ConfigurationLayer(
             name=layer.name,
@@ -651,6 +657,30 @@ class ConfigurationManager:
             configuration=env_config
         )
         return reloaded_layer
+
+    def _read_environment_configuration(self, prefix: str) -> dict:
+        """
+            Builds a configuration dictionary from the environment variables that start with
+            the prefix.  ``__`` separates nesting levels; a single ``_`` stays in the key.
+
+            :param prefix: The non-empty prefix that selects the environment variables.
+
+            :returns: The nested configuration dictionary.
+        """
+        env_config = {}
+
+        for env_key, env_value in os.environ.items():
+            if env_key.startswith(prefix) is False:
+                continue
+
+            stripped_key = env_key[len(prefix):].lower()
+            key_parts = [part for part in stripped_key.split(ENVIRONMENT_NESTING_SEPARATOR) if len(part) > 0]
+
+            if len(key_parts) > 0:
+                field_path = ".".join(key_parts)
+                self._set_nested_value(env_config, field_path, env_value)
+
+        return env_config
 
     def __repr__(self) -> str:
         """

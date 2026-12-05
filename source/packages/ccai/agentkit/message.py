@@ -25,6 +25,11 @@ from typing import Optional
 
 from ccai.agentkit.agentaddress import AgentAddress
 from ccai.agentkit.messagepattern import MessagePattern
+from ccai.agentkit.messagingerrors import MessageSerializationError
+
+# The fields a message dictionary must contain.
+_REQUIRED_MESSAGE_FIELDS = ("sender", "recipient", "pattern", "payload", "identifier", "timestamp")
+_REQUIRED_ADDRESS_FIELDS = ("agent_identifier", "transport_name")
 
 
 PAYLOAD_PREVIEW_MAX_LENGTH = 50
@@ -230,7 +235,16 @@ class Message:
             :param data: A dictionary containing message fields.
 
             :returns: A Message instance reconstructed from the dictionary data.
+            :raises MessageSerializationError: When the data is not a well-formed
+                message dictionary (MYT-205), for example a missing field or an
+                unknown pattern; received data is untrusted input.
         """
+        problem = cls._find_malformed_field(data)
+        if problem is not None:
+            raise MessageSerializationError(
+                format_name="dict", direction="deserialize", detail=problem
+            )
+
         sender = AgentAddress.from_dict(data["sender"])
         recipient = AgentAddress.from_dict(data["recipient"])
         pattern = MessagePattern.from_string(data["pattern"])
@@ -239,7 +253,13 @@ class Message:
         correlation_id = data.get("correlation_id", None)
         identifier = data["identifier"]
         timestamp_str = data["timestamp"]
-        timestamp = datetime.fromisoformat(timestamp_str)
+        try:
+            timestamp = datetime.fromisoformat(timestamp_str)
+        except ValueError as time_err:
+            raise MessageSerializationError(
+                format_name="dict", direction="deserialize",
+                detail="timestamp {!r} is not an ISO 8601 time: {}".format(timestamp_str, time_err)
+            ) from time_err
         serialization_format = data.get("serialization_format", None)
 
         message = cls(
@@ -254,6 +274,51 @@ class Message:
             serialization_format=serialization_format
         )
         return message
+
+    @staticmethod
+    def _find_malformed_field(data) -> Optional[str]:
+        """
+            Checks the structure of a message dictionary.
+
+            :param data: The data to check.
+
+            :returns: A description of the first problem found, or None when the
+                dictionary is a well-formed message.
+        """
+        if not isinstance(data, dict):
+            return "a message must be a dictionary, not {}".format(type(data).__name__)
+
+        for field_name in _REQUIRED_MESSAGE_FIELDS:
+            if field_name not in data:
+                return "the message has no '{}' field".format(field_name)
+
+        for address_field in ("sender", "recipient"):
+            address_data = data[address_field]
+            if not isinstance(address_data, dict):
+                return "the '{}' field must be a dictionary".format(address_field)
+            for field_name in _REQUIRED_ADDRESS_FIELDS:
+                if not isinstance(address_data.get(field_name), str):
+                    return "the '{}' address has no string '{}' field".format(address_field, field_name)
+            endpoint = address_data.get("endpoint", {})
+            if endpoint is not None and not isinstance(endpoint, dict):
+                return "the '{}' address endpoint must be a dictionary".format(address_field)
+
+        pattern_value = data["pattern"]
+        valid_patterns = [member.value for member in MessagePattern]
+        if not isinstance(pattern_value, str) or pattern_value.upper() not in valid_patterns:
+            return "unknown message pattern {!r} (valid: {})".format(pattern_value, ", ".join(valid_patterns))
+
+        if not isinstance(data["identifier"], str):
+            return "the 'identifier' field must be a string"
+
+        if not isinstance(data["timestamp"], str):
+            return "the 'timestamp' field must be an ISO 8601 string"
+
+        headers = data.get("headers", {})
+        if headers is not None and not isinstance(headers, dict):
+            return "the 'headers' field must be a dictionary"
+
+        return None
 
     @classmethod
     def from_json(cls, json_str: str) -> "Message":

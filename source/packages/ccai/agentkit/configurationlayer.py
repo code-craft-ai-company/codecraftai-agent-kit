@@ -24,13 +24,15 @@ class ConfigurationLayer:
         :param priority: The priority integer for merge ordering.
         :param source: The ConfigurationLayerSource indicating the origin of this layer.
         :param configuration: The configuration dictionary for this layer.
+        :param source_path: The absolute path of the file a FILE layer was read from, or None.
     """
 
     def __init__(self, name: str, priority: int, source: ConfigurationLayerSource,
-                 configuration: dict) -> None:
+                 configuration: dict, source_path: str = None) -> None:
         self._name = name
         self._priority = priority
         self._source = source
+        self._source_path = source_path
 
         if configuration is not None:
             self._configuration = dict(configuration)
@@ -65,6 +67,15 @@ class ConfigurationLayer:
             :returns: The ConfigurationLayerSource value.
         """
         return self._source
+
+    @property
+    def source_path(self) -> str:
+        """
+            The absolute path of the file a FILE layer was read from.
+
+            :returns: The absolute file path, or None for layers not read from a file.
+        """
+        return self._source_path
 
     @property
     def configuration(self) -> dict:

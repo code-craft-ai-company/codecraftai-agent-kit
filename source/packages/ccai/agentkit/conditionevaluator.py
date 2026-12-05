@@ -42,7 +42,12 @@ _COMPARISON_OPS = {
 # Mapping of AST unary operator types to Python unary functions.
 _UNARY_OPS = {
     ast.Not: operator.not_,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
 }
+
+# Unary operators that apply only to numbers (a sign on a numeric literal).
+_NUMERIC_UNARY_OPS = (ast.USub, ast.UAdd)
 
 # The set of AST node types that are allowed in condition expressions.
 _ALLOWED_NODE_TYPES = frozenset({
@@ -52,6 +57,8 @@ _ALLOWED_NODE_TYPES = frozenset({
     ast.Or,
     ast.UnaryOp,
     ast.Not,
+    ast.USub,
+    ast.UAdd,
     ast.Compare,
     ast.Eq,
     ast.NotEq,
@@ -486,7 +493,22 @@ class ConditionEvaluator:
                     workflow_name="(condition)", detail=detail
                 )
 
-            if not op_func(left, right):
+            try:
+                is_satisfied = op_func(left, right)
+            except TypeError as type_err:
+                # For example a missing step output field (None) compared with a
+                # number.  Report the expression instead of a raw TypeError (MYT-302).
+                raise WorkflowExecutionError(
+                    workflow_name="(condition)",
+                    step_id="(condition)",
+                    cause=TypeError(
+                        "Expression '{}' compares incompatible operands {!r} ({}) and {!r} ({}): {}".format(
+                            expression, left, type(left).__name__, right, type(right).__name__, type_err
+                        )
+                    )
+                ) from type_err
+
+            if not is_satisfied:
                 return False
 
             left = right
@@ -543,7 +565,7 @@ class ConditionEvaluator:
                           context: WorkflowContext,
                           expression: str) -> Any:
         """
-            Evaluates a UnaryOp node (``not``).
+            Evaluates a UnaryOp node (``not``, or a sign on a number).
 
             :param node: The ast.UnaryOp node to evaluate.
             :param context: The WorkflowContext for resolving
@@ -568,6 +590,17 @@ class ConditionEvaluator:
             raise WorkflowDefinitionError(
                 workflow_name="(condition)", detail=detail
             )
+
+        if isinstance(node.op, _NUMERIC_UNARY_OPS):
+            is_number = isinstance(operand, (int, float)) and not isinstance(operand, bool)
+            if not is_number:
+                detail = (
+                    "Expression '{}' applies a sign to a value that is not a "
+                    "number: {!r}".format(expression, operand)
+                )
+                raise WorkflowDefinitionError(
+                    workflow_name="(condition)", detail=detail
+                )
 
         result = op_func(operand)
         return result

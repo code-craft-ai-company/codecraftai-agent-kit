@@ -11,6 +11,7 @@
 """
 
 import logging
+import threading
 
 from ccai.agentkit.approvalrequest import ApprovalRequest
 
@@ -28,13 +29,20 @@ class ApprovalGate:
         requests by creating new ApprovalRequest instances with
         the updated status.
 
+        A request is resolved once: approve or reject on a request that is
+        no longer pending does nothing, and once a handler has resolved a
+        new request the remaining handlers are not invoked, so a rejecting
+        policy handler cannot be overridden by a later approver (MYT-003).
+
         Approval events are logged under the
         ``ccai.agentkit.workflow.approval`` logger.
     """
 
     def __init__(self) -> None:
         self._pending_requests = {}
+        self._resolution_events = {}
         self._handlers = []
+        self._lock = threading.Lock()
         self._logger = logging.getLogger("ccai.agentkit.workflow.approval")
         return
 
@@ -69,7 +77,9 @@ class ApprovalGate:
             status="pending"
         )
 
-        self._pending_requests[request.identifier] = request
+        with self._lock:
+            self._pending_requests[request.identifier] = request
+            self._resolution_events[request.identifier] = threading.Event()
 
         self._logger.info(
             "ApprovalRequest created: id=%s, execution=%s, "
@@ -77,7 +87,10 @@ class ApprovalGate:
             request.identifier, execution_id, step_id, description
         )
 
-        for handler in self._handlers:
+        for handler in list(self._handlers):
+            if self._pending_requests[request.identifier].status != "pending":
+                # The first resolution is final; later handlers are not asked.
+                break
             handler(request)
 
         rtnval = request
@@ -87,20 +100,46 @@ class ApprovalGate:
         """
             Resolves a pending approval as approved.
 
-            Removes the pending request and replaces it with a new
-            ApprovalRequest instance that has status "approved" and
+            Replaces the pending request with a new ApprovalRequest
+            instance that has status "approved" and
             the provided metadata merged in.
 
             :param request_id: The unique identifier of the
                 approval request to approve.
             :param metadata: An optional dictionary of approval
                 metadata to attach to the resolved request.
+
+            Does nothing when the request is unknown or no longer pending.
         """
-        if request_id not in self._pending_requests:
-            return
+        with self._lock:
+            original = self._pending_requests.get(request_id)
+            if original is None or original.status != "pending":
+                self._logger.info(
+                    "ApprovalRequest approve ignored: id=%s is not pending.", request_id
+                )
+                return
 
-        original = self._pending_requests.pop(request_id)
+            self._resolve(request_id, original, "approved", metadata, None)
 
+        self._logger.info(
+            "ApprovalRequest approved: id=%s, metadata=%r.",
+            request_id, metadata
+        )
+
+        return
+
+    def _resolve(self, request_id: str, original: ApprovalRequest, status: str,
+                 metadata: dict, rejection_reason: str) -> None:
+        """
+            Replaces a pending request with its resolved copy and wakes the waiters.
+            Must be called while holding the lock.
+
+            :param request_id: The request identifier.
+            :param original: The pending ApprovalRequest.
+            :param status: The resolved status, "approved" or "rejected".
+            :param metadata: Optional metadata to merge into the request metadata.
+            :param rejection_reason: The rejection reason, or None.
+        """
         merged_metadata = dict(original.metadata)
         if metadata is not None:
             merged_metadata.update(metadata)
@@ -111,18 +150,17 @@ class ApprovalGate:
             step_id=original.step_id,
             description=original.description,
             requesting_agent_id=original.requesting_agent_id,
-            status="approved",
+            status=status,
             metadata=merged_metadata,
-            rejection_reason=None,
+            rejection_reason=rejection_reason,
             timestamp=original.timestamp
         )
 
         self._pending_requests[request_id] = resolved
 
-        self._logger.info(
-            "ApprovalRequest approved: id=%s, metadata=%r.",
-            request_id, metadata
-        )
+        resolution_event = self._resolution_events.get(request_id)
+        if resolution_event is not None:
+            resolution_event.set()
 
         return
 
@@ -130,33 +168,26 @@ class ApprovalGate:
         """
             Resolves a pending approval as rejected.
 
-            Removes the pending request and replaces it with a new
-            ApprovalRequest instance that has status "rejected" and
+            Replaces the pending request with a new ApprovalRequest
+            instance that has status "rejected" and
             the provided rejection reason.
 
             :param request_id: The unique identifier of the
                 approval request to reject.
             :param reason: A string describing the reason for
                 rejection.
+
+            Does nothing when the request is unknown or no longer pending.
         """
-        if request_id not in self._pending_requests:
-            return
+        with self._lock:
+            original = self._pending_requests.get(request_id)
+            if original is None or original.status != "pending":
+                self._logger.info(
+                    "ApprovalRequest reject ignored: id=%s is not pending.", request_id
+                )
+                return
 
-        original = self._pending_requests.pop(request_id)
-
-        resolved = ApprovalRequest(
-            identifier=original.identifier,
-            execution_id=original.execution_id,
-            step_id=original.step_id,
-            description=original.description,
-            requesting_agent_id=original.requesting_agent_id,
-            status="rejected",
-            metadata=original.metadata,
-            rejection_reason=reason,
-            timestamp=original.timestamp
-        )
-
-        self._pending_requests[request_id] = resolved
+            self._resolve(request_id, original, "rejected", None, reason)
 
         self._logger.warning(
             "ApprovalRequest rejected: id=%s, reason='%s'.",
@@ -164,6 +195,38 @@ class ApprovalGate:
         )
 
         return
+
+    def get_request(self, request_id: str) -> ApprovalRequest:
+        """
+            Returns the current state of an approval request.
+
+            :param request_id: The unique identifier of the approval request.
+
+            :returns: The ApprovalRequest, or None if the identifier is unknown.
+        """
+        with self._lock:
+            rtnval = self._pending_requests.get(request_id)
+        return rtnval
+
+    def wait_for_resolution(self, request_id: str, timeout: float) -> ApprovalRequest:
+        """
+            Blocks until the approval request is approved or rejected or the timeout
+            elapses, and returns the request's state at that time.
+
+            :param request_id: The unique identifier of the approval request.
+            :param timeout: The longest time to wait, in seconds.
+
+            :returns: The ApprovalRequest (still "pending" when the wait timed out),
+                or None if the identifier is unknown.
+        """
+        with self._lock:
+            resolution_event = self._resolution_events.get(request_id)
+
+        if resolution_event is not None:
+            resolution_event.wait(timeout)
+
+        rtnval = self.get_request(request_id)
+        return rtnval
 
     def list_pending(self) -> list:
         """

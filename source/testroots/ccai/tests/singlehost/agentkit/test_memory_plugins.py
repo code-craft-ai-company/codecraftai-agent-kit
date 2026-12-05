@@ -360,11 +360,13 @@ def test_extension_not_available_logs_info_and_continues():
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
 
-    # Ensure ccai.extension is NOT in sys.modules
+    # Make ccai.extension unimportable, as when codecraftai-extension is not
+    # installed (a None entry in sys.modules makes the import raise
+    # ModuleNotFoundError; removing the entry would just re-import the
+    # installed package).
     had_module = "ccai.extension" in sys.modules
     original_module = sys.modules.get("ccai.extension", None)
-    if "ccai.extension" in sys.modules:
-        del sys.modules["ccai.extension"]
+    sys.modules["ccai.extension"] = None
 
     try:
         agent.initialize()

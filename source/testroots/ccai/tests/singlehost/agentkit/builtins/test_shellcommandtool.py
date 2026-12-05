@@ -122,7 +122,7 @@ def test_shellcommandtool_simple_echo_command():
 
         **Validates: Requirements 11.2**
     """
-    tool = ShellCommandTool()
+    tool = ShellCommandTool(allowed_executables=["echo"])
 
     inputs = {
         "command": "echo hello",
@@ -151,7 +151,7 @@ def test_shellcommandtool_timeout_raises_tool_execution_error():
 
         **Validates: Requirements 11.3**
     """
-    tool = ShellCommandTool()
+    tool = ShellCommandTool(allowed_executables=["sleep"])
 
     inputs = {
         "command": "sleep 10",
@@ -191,7 +191,7 @@ def test_shellcommandtool_missing_working_directory_raises_tool_execution_error(
 
         **Validates: Requirements 11.4**
     """
-    tool = ShellCommandTool()
+    tool = ShellCommandTool(allowed_executables=["echo"])
 
     inputs = {
         "command": "echo test",
@@ -255,20 +255,19 @@ def test_shellcommandtool_safe_mode_rejects_semicolon():
 
 def test_shellcommandtool_safe_mode_false_allows_metacharacters():
     """
-        ShellCommandTool does not reject metacharacters when safe_mode
-        is False. The command is split with shlex so the metacharacter
+        ShellCommandTool does not reject metacharacters when the application
+        constructs it with safe_mode=False. The command is split with shlex so the metacharacter
         is passed as a literal argument rather than interpreted by a shell.
 
         **Validates: Requirements 11.5, 11.6**
     """
-    tool = ShellCommandTool()
+    tool = ShellCommandTool(safe_mode=False, allowed_executables=["echo"])
 
     temp_dir = tempfile.mkdtemp()
 
     try:
         inputs = {
             "command": "echo hello",
-            "safe_mode": False,
             "working_directory": temp_dir,
         }
 

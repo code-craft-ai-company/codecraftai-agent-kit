@@ -3,7 +3,7 @@
 
     Contains unit tests for PlatformDetector environment-based detection
     including AWS, Azure, GCP, LOCAL default, configuration hint override,
-    multiple platform conflict, and repr/str output.
+    multiple platform conflict (LOCAL with a warning), and repr/str output.
 
     Feature: cross-platform-runtime
 
@@ -12,9 +12,9 @@
     :synopsis: Unit tests for PlatformDetector.
 """
 
+import logging
 import os
 
-from ccai.agentkit.platform.errors import PlatformDetectionError
 from ccai.agentkit.platform.platformdetector import PlatformDetector
 from ccai.agentkit.platform.platformtype import PlatformType
 from ccai.testbase.mocking import Mock
@@ -24,10 +24,13 @@ from ccai.testbase.mocking import Mock
 # Helpers
 # ---------------------------------------------------------------------------
 
-# All cloud env vars that the detector checks, used for cleanup.
+# All cloud env vars that the detector checks (runtime-injected indicators,
+# MYT-853) and the workstation/CLI variables it must ignore, used for cleanup.
 ALL_CLOUD_ENV_VARS = [
     "AWS_LAMBDA_FUNCTION_NAME", "AWS_EXECUTION_ENV", "AWS_REGION",
+    "FUNCTIONS_WORKER_RUNTIME", "WEBSITE_INSTANCE_ID",
     "AZURE_FUNCTIONS_ENVIRONMENT", "WEBSITE_SITE_NAME", "AZURE_REGION",
+    "K_SERVICE", "FUNCTION_TARGET",
     "GOOGLE_CLOUD_PROJECT", "FUNCTION_NAME", "GCP_REGION",
 ]
 
@@ -103,8 +106,8 @@ def test_detect_azure_with_azure_env_vars():
     saved = _save_env_vars()
     _clear_all_cloud_env_vars()
 
-    os.environ["AZURE_FUNCTIONS_ENVIRONMENT"] = "Production"
-    os.environ["WEBSITE_SITE_NAME"] = "my-app"
+    os.environ["FUNCTIONS_WORKER_RUNTIME"] = "python"
+    os.environ["WEBSITE_INSTANCE_ID"] = "0123456789abcdef"
 
     try:
         detector = PlatformDetector()
@@ -131,8 +134,8 @@ def test_detect_gcp_with_gcp_env_vars():
     saved = _save_env_vars()
     _clear_all_cloud_env_vars()
 
-    os.environ["GOOGLE_CLOUD_PROJECT"] = "my-project"
-    os.environ["GCP_REGION"] = "us-central1"
+    os.environ["K_SERVICE"] = "my-service"
+    os.environ["FUNCTION_TARGET"] = "handler"
 
     try:
         detector = PlatformDetector()
@@ -209,44 +212,46 @@ def test_detect_configuration_hint_overrides_environment():
 # Multiple platform conflict tests
 # ---------------------------------------------------------------------------
 
-def test_detect_multiple_platforms_raises_platform_detection_error():
+def test_detect_multiple_platforms_returns_local_with_warning():
     """
-        Verify that PlatformDetector raises PlatformDetectionError when
-        multiple cloud platforms are detected simultaneously.
+        Verify that PlatformDetector returns LOCAL and logs a warning when
+        runtime indicators of more than one cloud platform are present
+        (MYT-853; formerly a PlatformDetectionError).
     """
     saved = _save_env_vars()
     _clear_all_cloud_env_vars()
 
     os.environ["AWS_LAMBDA_FUNCTION_NAME"] = "my-function"
-    os.environ["AZURE_FUNCTIONS_ENVIRONMENT"] = "Production"
+    os.environ["FUNCTIONS_WORKER_RUNTIME"] = "python"
+
+    log_records = []
+    handler = logging.Handler()
+    handler.emit = lambda record: log_records.append(record)
+    detector_logger = logging.getLogger("ccai.agentkit.platform.detector")
+    detector_logger.addHandler(handler)
 
     try:
         detector = PlatformDetector()
+        result = detector.detect()
 
-        caught = False
-        error_message = ""
-        try:
-            detector.detect()
-        except PlatformDetectionError as err:
-            caught = True
-            error_message = str(err)
-
-        assert caught is True, (
-            "detect() should raise PlatformDetectionError when multiple platforms detected"
+        assert result is PlatformType.LOCAL, (
+            "detect() should return LOCAL when several platforms are indicated, "
+            "got: {!r}".format(result)
         )
-        assert "Multiple" in error_message or "multiple" in error_message, (
-            "Error message should mention multiple platforms, got: {!r}".format(error_message)
-        )
+        warned = [r for r in log_records if r.levelno == logging.WARNING and "more than one" in r.getMessage()]
+        assert len(warned) == 1, "A warning should name the conflicting indicators"
     finally:
+        detector_logger.removeHandler(handler)
         _restore_env_vars(saved)
 
     return
 
 
-def test_detect_three_platforms_raises_platform_detection_error():
+def test_detect_workstation_region_variables_are_not_indicators():
     """
-        Verify that PlatformDetector raises PlatformDetectionError when
-        all three cloud platforms are detected simultaneously.
+        Verify that region/project variables that workstations and CLIs set
+        (AWS_REGION, AZURE_REGION, GCP_REGION, GOOGLE_CLOUD_PROJECT) do not
+        select a cloud platform (MYT-853).
     """
     saved = _save_env_vars()
     _clear_all_cloud_env_vars()
@@ -254,18 +259,14 @@ def test_detect_three_platforms_raises_platform_detection_error():
     os.environ["AWS_REGION"] = "us-east-1"
     os.environ["AZURE_REGION"] = "westus2"
     os.environ["GCP_REGION"] = "us-central1"
+    os.environ["GOOGLE_CLOUD_PROJECT"] = "my-project"
 
     try:
         detector = PlatformDetector()
+        result = detector.detect()
 
-        caught = False
-        try:
-            detector.detect()
-        except PlatformDetectionError:
-            caught = True
-
-        assert caught is True, (
-            "detect() should raise PlatformDetectionError when three platforms detected"
+        assert result is PlatformType.LOCAL, (
+            "detect() should return LOCAL for workstation variables, got: {!r}".format(result)
         )
     finally:
         _restore_env_vars(saved)
