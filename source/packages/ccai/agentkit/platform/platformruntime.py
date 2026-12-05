@@ -14,6 +14,9 @@ import os
 
 from typing import Optional
 
+from ccai.agentkit.agentkitfactoryprotocol import ExtensionSupportNotInstalledError
+from ccai.agentkit.agentkitfactoryprotocol import query_agentkit_extensions
+from ccai.agentkit.platform.adapters.platformadapter import PlatformAdapter
 from ccai.agentkit.platform.errors import PlatformError
 from ccai.agentkit.platform.platformconfiguration import PlatformConfiguration
 from ccai.agentkit.platform.platformdetector import PlatformDetector
@@ -164,8 +167,9 @@ class PlatformRuntime:
             configuration is provided (with platform_type as None), the
             detected platform type is merged with the provided settings.
 
-            The method checks the codecraftai-extension ExtensionPoint for
-            plugin adapters before falling back to built-in adapters.
+            The method checks the "ccai.agentkit.platform.adapters" extension
+            point (AgentKitFactoryProtocol) for plugin adapters before falling
+            back to built-in adapters.
 
             :param configuration: Optional PlatformConfiguration. If None or
                 partial, environment-derived defaults are used.
@@ -225,25 +229,13 @@ class PlatformRuntime:
             :returns: A PlatformAdapter instance or None.
         """
         try:
-            from ccai.extension import ExtensionPoint
-            extension_point = ExtensionPoint("ccai.agentkit.platform.adapters")
-            discovered_adapters = extension_point.query()
+            discovered_adapters = query_agentkit_extensions("ccai.agentkit.platform.adapters")
 
             for adapter_entry in discovered_adapters:
                 try:
-                    if hasattr(adapter_entry, "platform_type"):
-                        adapter_platform = adapter_entry.platform_type
-                    else:
-                        adapter_instance = adapter_entry(configuration=configuration)
-                        adapter_platform = adapter_instance.platform_type
-
-                        if adapter_platform == platform_type:
-                            rtnval = adapter_instance
-                            return rtnval
-                        continue
-
-                    if adapter_platform == platform_type:
-                        adapter_instance = adapter_entry(configuration=configuration)
+                    adapter_instance = cls._select_plugin_adapter(adapter_entry, platform_type,
+                                                                  configuration)
+                    if adapter_instance is not None:
                         rtnval = adapter_instance
                         return rtnval
 
@@ -253,7 +245,7 @@ class PlatformRuntime:
                         str(adapter_entry), str(plugin_err)
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             logger.info(
                 "codecraftai-extension not available; skipping platform adapter "
                 "plugin discovery."
@@ -265,6 +257,60 @@ class PlatformRuntime:
             )
 
         return None
+
+    @classmethod
+    def _select_plugin_adapter(cls, adapter_entry, platform_type: PlatformType,
+                               configuration: PlatformConfiguration):
+        """
+            Returns the adapter a discovered plugin entry provides for the target
+            platform type, or None when the entry is for another platform type.
+
+            An entry is a PlatformAdapter instance (used as it is), a PlatformAdapter
+            class or another callable that creates an adapter when called with
+            ``configuration``.  A class or callable whose ``platform_type`` attribute
+            holds a PlatformType (or its string value) is called only when it matches;
+            otherwise it is called once and the created adapter's platform_type is
+            compared (MYT-027).
+
+            :param adapter_entry: The discovered plugin entry.
+            :param platform_type: The target PlatformType.
+            :param configuration: The PlatformConfiguration.
+
+            :returns: A PlatformAdapter instance or None.
+        """
+        if isinstance(adapter_entry, PlatformAdapter):
+            if cls._is_same_platform_type(adapter_entry.platform_type, platform_type):
+                return adapter_entry
+            return None
+
+        declared_platform = getattr(adapter_entry, "platform_type", None)
+        if isinstance(declared_platform, (PlatformType, str)):
+            if not cls._is_same_platform_type(declared_platform, platform_type):
+                return None
+            rtnval = adapter_entry(configuration=configuration)
+            return rtnval
+
+        adapter_instance = adapter_entry(configuration=configuration)
+        if cls._is_same_platform_type(adapter_instance.platform_type, platform_type):
+            return adapter_instance
+
+        return None
+
+    @staticmethod
+    def _is_same_platform_type(candidate, platform_type: PlatformType) -> bool:
+        """
+            Compares a PlatformType, or its string value, with a PlatformType.
+
+            :param candidate: A PlatformType or string.
+            :param platform_type: The target PlatformType.
+
+            :returns: True when they name the same platform type.
+        """
+        if isinstance(candidate, PlatformType):
+            rtnval = candidate is platform_type
+        else:
+            rtnval = isinstance(candidate, str) and candidate.lower() == platform_type.value.lower()
+        return rtnval
 
     @classmethod
     def _create_builtin_adapter(cls, platform_type: PlatformType,

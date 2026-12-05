@@ -158,7 +158,7 @@ The LLM Integration feature extends the `codecraftai-agent-kit` SDK with a unifi
 10. FOR ALL valid PromptTemplate instances, calling to_json and then from_json SHALL produce an equivalent PromptTemplate object (round-trip property).
 11. THE PromptTemplateRegistry SHALL support registration of a PromptTemplate instance using the template name and version as a composite key.
 12. IF a PromptTemplate with a duplicate name and version is registered, THEN THE PromptTemplateRegistry SHALL raise a SemanticError that includes the duplicate name and version.
-13. THE PromptTemplateRegistry SHALL support lookup of a PromptTemplate by name and optional version, returning the latest version when no version is specified.
+13. THE PromptTemplateRegistry SHALL support lookup of a PromptTemplate by name and optional version, returning the latest version when no version is specified. Versions are ordered semantically: dot-separated numeric parts compare as numbers (1.10.0 is later than 1.9.0), non-numeric parts sort after numeric parts and compare as text, a pre-release (after '-') sorts before its release, build metadata (after '+') is ignored, and remaining ties are ordered by the full version text.
 14. THE PromptTemplateRegistry SHALL support enumeration of all registered PromptTemplate instances as a list.
 15. THE PromptTemplateRegistry SHALL expose a read-only property for the count of registered templates.
 16. THE PromptTemplateRegistry SHALL support loading PromptTemplate definitions from a JSON file path.

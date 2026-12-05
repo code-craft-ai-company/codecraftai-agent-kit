@@ -16,12 +16,12 @@
 """
 
 import abc
-import os
 import sys
 
 from ccai.agentkit.logformatter import LogFormatter
 from ccai.agentkit.observabilityerror import ObservabilityError
 from ccai.agentkit.structuredlogentry import StructuredLogEntry
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 class LogExporter(abc.ABC):
@@ -236,10 +236,7 @@ class FileLogExporter(LogExporter):
 
             :returns: The resolved file path string.
         """
-        if self._app_context is not None:
-            resolved = os.path.join(self._app_context.directory, self._file_path)
-        else:
-            resolved = self._file_path
+        resolved = resolve_app_context_path(self._file_path, self._app_context)
 
         return resolved
 

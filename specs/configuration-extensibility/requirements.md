@@ -99,9 +99,9 @@ The Configuration & Extensibility feature extends the `codecraftai-agent-kit` SD
 
 1. THE ConfigurationManager SHALL provide a load_from_dict method that accepts a dictionary and an optional layer name, creates a ConfigurationLayer with ConfigurationLayerSource.RUNTIME, and adds the layer to the configuration hierarchy.
 2. THE ConfigurationManager SHALL provide a load_from_file method that accepts a file path string, detects the file format (JSON or YAML), loads the configuration, creates a ConfigurationLayer with ConfigurationLayerSource.FILE, and adds the layer to the configuration hierarchy.
-3. THE ConfigurationManager SHALL provide a load_from_environment method that accepts an optional prefix string, reads environment variables matching the prefix, creates a ConfigurationLayer with ConfigurationLayerSource.ENVIRONMENT, and adds the layer to the configuration hierarchy.
+3. THE ConfigurationManager SHALL provide a load_from_environment method that accepts a required, non-empty prefix string (raising SemanticError when it is missing or empty, so the whole process environment is never imported), reads environment variables matching the prefix, creates a ConfigurationLayer with ConfigurationLayerSource.ENVIRONMENT, and adds the layer to the configuration hierarchy.
 4. WHEN a file path is provided, THE ConfigurationManager SHALL resolve the file path relative to the AppContext directory provided by `codecraftai-this-app`.
-5. WHEN loading from environment variables with a prefix, THE ConfigurationManager SHALL strip the prefix from variable names and convert the remaining name to a dot-separated field path using underscore-to-dot conversion.
+5. WHEN loading from environment variables with a prefix, THE ConfigurationManager SHALL strip the prefix from variable names, lower-case the remaining name, and convert it to a dot-separated field path in which a double underscore (`__`) separates nesting levels and a single underscore is kept as part of the key (for example `PREFIX_LOG_LEVEL` sets `log_level` and `PREFIX_LLM__MAX_TOKENS` sets `llm.max_tokens`).
 6. IF a configuration file does not exist at the specified path, THEN THE ConfigurationManager SHALL raise a ConfigurationError that includes the file path.
 7. IF a configuration file contains invalid JSON or YAML syntax, THEN THE ConfigurationManager SHALL raise a ConfigurationError that includes the file path and the parsing error detail.
 8. THE ConfigurationManager SHALL provide a load_defaults method that accepts a dictionary of default values, creates a ConfigurationLayer with ConfigurationLayerSource.DEFAULTS and the lowest priority, and adds the layer to the configuration hierarchy.
@@ -343,7 +343,7 @@ The Configuration & Extensibility feature extends the `codecraftai-agent-kit` SD
 3. WHEN a plugin is activated, THE PluginManager SHALL invoke the plugin's on_activate callback if the plugin implements the PluginLifecycleHook interface.
 4. WHEN a plugin is deactivated, THE PluginManager SHALL invoke the plugin's on_deactivate callback if the plugin implements the PluginLifecycleHook interface.
 5. WHEN a plugin is unloaded, THE PluginManager SHALL invoke the plugin's on_unload callback if the plugin implements the PluginLifecycleHook interface.
-6. IF a PluginLifecycleHook callback raises an exception, THEN THE PluginManager SHALL log the exception at WARNING level including the plugin name and the hook name, and continue the lifecycle operation.
+6. IF a PluginLifecycleHook on_load or on_activate callback raises an exception, THEN THE PluginManager SHALL log the exception at WARNING level including the plugin name and the hook name, transition the plugin status to FAILED, and raise a PluginLoadError chained to the original exception. IF an on_deactivate or on_unload callback raises an exception, THEN THE PluginManager SHALL log it at WARNING level including the plugin name and the hook name, and continue the lifecycle operation.
 
 ### Requirement 19: Plugin Configuration
 

@@ -8,6 +8,7 @@
 
 import abc
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -50,6 +51,7 @@ class MemoryStore(abc.ABC):
         self._embedding_provider = embedding_provider
         self._expiration_policy = expiration_policy
         self._credential_names = list(credential_names) if credential_names is not None else []
+        self._last_expiry_cleanup = None
         return
 
     @property
@@ -175,8 +177,7 @@ class MemoryStore(abc.ABC):
             reference_time = datetime.now(timezone.utc)
 
         removed_count = 0
-        all_result = self.search(MemoryQuery())
-        for entry in all_result.entries:
+        for entry in self._entries_for_cleanup():
             if entry.is_expired(reference_time=reference_time):
                 self.delete(identifier=entry.identifier)
                 removed_count = removed_count + 1
@@ -189,6 +190,35 @@ class MemoryStore(abc.ABC):
 
         rtnval = removed_count
         return rtnval
+
+    def _entries_for_cleanup(self) -> list:
+        """
+            Returns every stored entry, expired entries included, for
+            cleanup_expired. Stores whose search hides expired entries override it.
+
+            :returns: A list of MemoryEntry objects.
+        """
+        rtnval = list(self.search(MemoryQuery()).entries)
+        return rtnval
+
+    def _maybe_cleanup_expired(self) -> None:
+        """
+            Removes expired entries when the store has an ExpirationPolicy and its
+            cleanup_interval has elapsed since the last cleanup. The built-in stores
+            call it from store and search, so expired entries are cleaned up without
+            a background thread (MYT-310).
+        """
+        if self._expiration_policy is None:
+            return
+
+        now = time.monotonic()
+        interval = self._expiration_policy.cleanup_interval
+        if self._last_expiry_cleanup is not None and (now - self._last_expiry_cleanup) < interval:
+            return
+
+        self._last_expiry_cleanup = now
+        self.cleanup_expired()
+        return
 
     def _generate_embedding_if_needed(self, entry: MemoryEntry) -> MemoryEntry:
         """

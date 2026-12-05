@@ -259,9 +259,19 @@ class AwsComputeService(ComputeService):
         """
         try:
             client = self._get_client()
-            response = client.list_functions()
-            functions = response.get("Functions", [])
-            rtnval = [f["FunctionName"] for f in functions]
+
+            # ListFunctions returns at most 50 functions per page (MYT-312).
+            rtnval = []
+            list_kwargs = {}
+            while True:
+                response = client.list_functions(**list_kwargs)
+                functions = response.get("Functions", [])
+                rtnval.extend(f["FunctionName"] for f in functions)
+
+                next_marker = response.get("NextMarker")
+                if not isinstance(next_marker, str) or len(next_marker) == 0:
+                    break
+                list_kwargs["Marker"] = next_marker
 
         except ComputeError:
             raise
@@ -560,9 +570,18 @@ class AwsStorageService(StorageService):
             if prefix is not None:
                 list_kwargs["Prefix"] = prefix
 
-            response = client.list_objects_v2(**list_kwargs)
-            contents = response.get("Contents", [])
-            rtnval = [obj["Key"] for obj in contents]
+            # ListObjectsV2 returns at most 1,000 keys per page (MYT-312).
+            rtnval = []
+            while True:
+                response = client.list_objects_v2(**list_kwargs)
+                contents = response.get("Contents", [])
+                rtnval.extend(obj["Key"] for obj in contents)
+
+                next_token = response.get("NextContinuationToken")
+                is_truncated = response.get("IsTruncated") is True
+                if not is_truncated or not isinstance(next_token, str) or len(next_token) == 0:
+                    break
+                list_kwargs["ContinuationToken"] = next_token
 
         except StorageError:
             raise
@@ -1129,9 +1148,19 @@ class AwsMessagingService(MessagingService):
         """
         try:
             client = self._get_client()
-            response = client.list_queues()
-            queue_urls = response.get("QueueUrls", [])
-            rtnval = [url.split("/")[-1] for url in queue_urls]
+
+            # ListQueues returns at most 1,000 queues per page (MYT-312).
+            rtnval = []
+            list_kwargs = {}
+            while True:
+                response = client.list_queues(**list_kwargs)
+                queue_urls = response.get("QueueUrls", [])
+                rtnval.extend(url.split("/")[-1] for url in queue_urls)
+
+                next_token = response.get("NextToken")
+                if not isinstance(next_token, str) or len(next_token) == 0:
+                    break
+                list_kwargs["NextToken"] = next_token
 
         except MessagingError:
             raise

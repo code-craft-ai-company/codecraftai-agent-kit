@@ -931,14 +931,17 @@ def test_azure_messaging_create_queue_raises_messaging_error_on_exception():
     """
         Verify that create_queue raises MessagingError on client exception.
     """
+    # Queue administration uses ServiceBusAdministrationClient (MYT-028).
     mock_client = _create_mock_servicebus_client()
-    mock_client.mock_context().mock_method(
-        "get_queue_admin", side_effect=_raise_runtime_error("access denied")
+    mock_admin_client = _create_mock_servicebus_client()
+    mock_admin_client.mock_context().mock_method(
+        "create_queue", side_effect=_raise_runtime_error("access denied")
     )
 
     svc = AzureMessagingService(
         platform_type=PlatformType.AZURE,
-        servicebus_client=mock_client
+        servicebus_client=mock_client,
+        servicebus_admin_client=mock_admin_client
     )
 
     raised = False
@@ -955,14 +958,17 @@ def test_azure_messaging_delete_queue_raises_messaging_error_on_exception():
     """
         Verify that delete_queue raises MessagingError on client exception.
     """
+    # Queue administration uses ServiceBusAdministrationClient (MYT-028).
     mock_client = _create_mock_servicebus_client()
-    mock_client.mock_context().mock_method(
-        "get_queue_admin", side_effect=_raise_runtime_error("access denied")
+    mock_admin_client = _create_mock_servicebus_client()
+    mock_admin_client.mock_context().mock_method(
+        "delete_queue", side_effect=_raise_runtime_error("access denied")
     )
 
     svc = AzureMessagingService(
         platform_type=PlatformType.AZURE,
-        servicebus_client=mock_client
+        servicebus_client=mock_client,
+        servicebus_admin_client=mock_admin_client
     )
 
     raised = False
@@ -979,14 +985,17 @@ def test_azure_messaging_list_queues_raises_messaging_error_on_exception():
     """
         Verify that list_queues raises MessagingError on client exception.
     """
+    # Queue administration uses ServiceBusAdministrationClient (MYT-028).
     mock_client = _create_mock_servicebus_client()
-    mock_client.mock_context().mock_method(
-        "get_queue_admin", side_effect=_raise_runtime_error("access denied")
+    mock_admin_client = _create_mock_servicebus_client()
+    mock_admin_client.mock_context().mock_method(
+        "list_queues", side_effect=_raise_runtime_error("access denied")
     )
 
     svc = AzureMessagingService(
         platform_type=PlatformType.AZURE,
-        servicebus_client=mock_client
+        servicebus_client=mock_client,
+        servicebus_admin_client=mock_admin_client
     )
 
     raised = False
@@ -1003,14 +1012,17 @@ def test_azure_messaging_is_available_false():
     """
         Verify that is_available returns False when list_queues fails.
     """
+    # Queue administration uses ServiceBusAdministrationClient (MYT-028).
     mock_client = _create_mock_servicebus_client()
-    mock_client.mock_context().mock_method(
-        "get_queue_admin", side_effect=_raise_runtime_error("fail")
+    mock_admin_client = _create_mock_servicebus_client()
+    mock_admin_client.mock_context().mock_method(
+        "list_queues", side_effect=_raise_runtime_error("fail")
     )
 
     svc = AzureMessagingService(
         platform_type=PlatformType.AZURE,
-        servicebus_client=mock_client
+        servicebus_client=mock_client,
+        servicebus_admin_client=mock_admin_client
     )
 
     assert svc.is_available() is False, "is_available should return False"

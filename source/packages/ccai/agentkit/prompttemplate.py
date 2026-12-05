@@ -9,6 +9,7 @@
 """
 
 import json
+import re
 import string
 
 from ccai.agentkit.errors import SemanticError
@@ -49,8 +50,14 @@ class PromptTemplate:
         variables = []
 
         for _, field_name, _, _ in formatter.parse(self._template):
-            if field_name is not None and field_name not in variables:
-                variables.append(field_name)
+            if field_name is None:
+                continue
+
+            # A field such as {user.name} or {user[name]} needs the value 'user'
+            # (MYT-694), so the variable is the part before the first '.' or '['.
+            variable_name = re.split(r"[.\[]", field_name, maxsplit=1)[0]
+            if variable_name not in variables:
+                variables.append(variable_name)
 
         rtnval = variables
         return rtnval

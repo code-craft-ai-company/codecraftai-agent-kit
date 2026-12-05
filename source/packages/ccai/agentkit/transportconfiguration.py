@@ -15,13 +15,13 @@
 """
 
 import json
-import os
 
 from typing import Optional
 
 import yaml
 
 from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.appcontextpaths import resolve_app_context_path
 
 
 class TransportConfiguration:
@@ -55,6 +55,12 @@ class TransportConfiguration:
 
     VALID_PROTOCOL_TYPES = {"http", "websocket", "grpc", "message_queue"}
     REQUIRED_FIELDS = ["protocol_type", "host", "port"]
+
+    # URL schemes accepted as a host prefix, mapped to whether they use TLS.
+    HOST_SCHEME_TLS = {
+        "https": True, "wss": True, "grpcs": True,
+        "http": False, "ws": False, "grpc": False,
+    }
 
     def __init__(self, protocol_type: str, host: str, port: int,
                  path: str = None, headers: dict = None,
@@ -189,6 +195,55 @@ class TransportConfiguration:
             :returns: A dictionary of option key-value pairs.
         """
         return dict(self._options)
+
+    @property
+    def use_tls(self) -> bool:
+        """
+            Whether the http, websocket and grpc transports use TLS (MYT-204).
+
+            An explicit ``options["tls"]`` wins; otherwise a scheme prefix on the
+            host (``https://``, ``wss://``, ``grpcs://`` or ``http://``, ``ws://``,
+            ``grpc://``) decides; otherwise TLS is used. Set ``{"tls": False}`` to
+            use a cleartext connection.
+
+            :returns: True when the transport uses TLS.
+            :raises ConfigurationError: When ``options["tls"]`` contradicts the
+                scheme prefix of the host.
+        """
+        scheme_tls = None
+        scheme, separator, _ = self._host.partition("://")
+        if separator != "":
+            scheme_tls = self.HOST_SCHEME_TLS.get(scheme.strip().lower())
+
+        if "tls" in self._options:
+            explicit_tls = bool(self._options["tls"])
+            if scheme_tls is not None and scheme_tls != explicit_tls:
+                errmsg = (
+                    "Transport option tls={} contradicts the scheme of host '{}'."
+                ).format(explicit_tls, self._host)
+                raise ConfigurationError(errmsg)
+            rtnval = explicit_tls
+        elif scheme_tls is not None:
+            rtnval = scheme_tls
+        else:
+            rtnval = True
+
+        return rtnval
+
+    @property
+    def endpoint_host(self) -> str:
+        """
+            The host name without a URL scheme prefix or a trailing slash,
+            for building transport URLs and targets.
+
+            :returns: The host name.
+        """
+        host = self._host.strip()
+        _, separator, remainder = host.partition("://")
+        if separator != "":
+            host = remainder
+        rtnval = host.rstrip("/")
+        return rtnval
 
     @property
     def credential_references(self) -> dict:
@@ -341,11 +396,7 @@ class TransportConfiguration:
             :raises ConfigurationError: If required fields are missing
                 or the protocol type is invalid.
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            base_dir = app_context.home_directory
-            resolved_path = os.path.join(base_dir, file_path)
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         with open(resolved_path, "r") as fh:
             json_str = fh.read()
@@ -393,11 +444,7 @@ class TransportConfiguration:
             :raises ConfigurationError: If required fields are missing
                 or the protocol type is invalid.
         """
-        resolved_path = file_path
-
-        if app_context is not None:
-            base_dir = app_context.home_directory
-            resolved_path = os.path.join(base_dir, file_path)
+        resolved_path = resolve_app_context_path(file_path, app_context)
 
         with open(resolved_path, "r") as fh:
             yaml_str = fh.read()

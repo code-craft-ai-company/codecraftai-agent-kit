@@ -20,6 +20,7 @@ from ccai.testbase.properties.strategies import composite
 from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.prompttemplate import PromptTemplate
 from ccai.agentkit.prompttemplateregistry import PromptTemplateRegistry
+from ccai.agentkit.versionordering import version_sort_key
 
 
 # ---------------------------------------------------------------------------
@@ -541,14 +542,15 @@ def test_registry_duplicate_registration_raises_semantic_error(
 
 
 @given(templates=_unique_template_specs(min_size=1, max_size=15), constraints={"max_examples": 50})
-def test_registry_lookup_latest_version_returns_lexicographic_max(
+def test_registry_lookup_latest_version_returns_semantic_max(
     templates: list,
 ) -> None:
     """
         **Validates: Requirements 7.13**
 
         lookup(name) without version shall return the template with the
-        lexicographically latest version string for that name.
+        latest version for that name in semantic version order
+        (ccai.agentkit.versionordering; MYT-697, D33).
     """
     registry = PromptTemplateRegistry()
 
@@ -563,8 +565,8 @@ def test_registry_lookup_latest_version_returns_lexicographic_max(
         by_name[pt.name].append(pt)
 
     for name, group in by_name.items():
-        # The expected latest is the one with the lexicographically largest version
-        expected_latest = sorted(group, key=lambda t: t.version)[-1]
+        # The expected latest is the one with the semantically largest version
+        expected_latest = sorted(group, key=lambda t: version_sort_key(t.version))[-1]
 
         result = registry.lookup(name)
 

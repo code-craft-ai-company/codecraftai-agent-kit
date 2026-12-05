@@ -10,8 +10,8 @@
     format (JSON by default), and sends them as WebSocket text frames
     for textual formats such as JSON and as binary frames otherwise.
 
-    TLS is supported via wss:// URL scheme when the configuration
-    options include ``{"tls": True}``.
+    TLS (wss) is used unless the configuration options include
+    ``{"tls": False}``.
 
     The transport exposes a connection_state property that tracks
     the current state of the WebSocket connection as one of
@@ -61,8 +61,8 @@ class WebSocketTransport(Transport):
         Uses a WebSocket client that provides connect, send, recv,
         and close methods. The transport constructs the target URL
         from the TransportConfiguration host, port, and optional
-        path fields. TLS is supported via wss:// URL scheme when
-        the configuration options include ``{"tls": True}``.
+        path fields. TLS (wss) is used unless the configuration
+        options include ``{"tls": False}``.
 
         The connect method establishes a persistent WebSocket
         connection to the configured endpoint. The disconnect method
@@ -133,18 +133,17 @@ class WebSocketTransport(Transport):
             host, port, and optional path fields.
 
             The URL scheme is determined by the TLS setting in the
-            configuration options. When ``options["tls"]`` is True,
-            the scheme is "wss"; otherwise it is "ws".
+            configuration (TransportConfiguration.use_tls): "wss"
+            unless ``options["tls"]`` is False or the host has a
+            ``ws://`` prefix.
 
             :returns: The WebSocket URL string.
         """
         config = self._configuration
-        options = config.options
 
-        use_tls = options.get("tls", False)
-        scheme = "wss" if use_tls else "ws"
+        scheme = "wss" if config.use_tls else "ws"
 
-        host = config.host
+        host = config.endpoint_host
         port = config.port
         path = config.path
 
@@ -166,10 +165,7 @@ class WebSocketTransport(Transport):
             :returns: An ssl.SSLContext instance or None if TLS is
                 not enabled.
         """
-        options = self._configuration.options
-        use_tls = options.get("tls", False)
-
-        if not use_tls:
+        if not self._configuration.use_tls:
             return None
 
         ssl_context = ssl.create_default_context()

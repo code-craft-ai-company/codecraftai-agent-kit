@@ -4,6 +4,7 @@
 """
 
 import logging
+import threading
 import time
 
 from ccai.agentkit.healthcheckregistry import HealthCheckRegistry
@@ -30,6 +31,8 @@ class HealthMonitor:
         self._healing_policies = {}
         self._healing_attempt_counts = {}
         self._healing_cooldown_timestamps = {}
+        self._stop_event = threading.Event()
+        self._monitor_thread = None
         self._logger = logging.getLogger("ccai.agentkit.resilience")
         return
 
@@ -91,17 +94,49 @@ class HealthMonitor:
 
     def start(self) -> None:
         """
-            Marks the monitor as active. Actual periodic scheduling is
-            handled externally (e.g., by the Agent lifecycle).
+            Marks the monitor as active and starts a daemon thread that runs
+            :meth:`check_now` every ``check_interval`` seconds until :meth:`stop`
+            is called.  Calling start on an active monitor does nothing.
         """
+        if self._is_active is True:
+            return
+
         self._is_active = True
+        self._stop_event = threading.Event()
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            args=(self._stop_event,),
+            name="HealthMonitor",
+            daemon=True
+        )
+        self._monitor_thread.start()
         return
 
     def stop(self) -> None:
         """
-            Marks the monitor as inactive.
+            Marks the monitor as inactive, stops the periodic thread and waits
+            for it to finish.
         """
         self._is_active = False
+        self._stop_event.set()
+
+        monitor_thread = self._monitor_thread
+        self._monitor_thread = None
+        if monitor_thread is not None and monitor_thread is not threading.current_thread():
+            monitor_thread.join(timeout=self._check_interval + 5.0)
+
+        return
+
+    def _monitor_loop(self, stop_event: threading.Event) -> None:
+        """
+            Runs the registered health checks every ``check_interval`` seconds
+            until the stop event is set.
+
+            :param stop_event: The event that ends the loop.
+        """
+        while stop_event.wait(self._check_interval) is False:
+            self.check_now()
+
         return
 
     def check_now(self) -> dict:

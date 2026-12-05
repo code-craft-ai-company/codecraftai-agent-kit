@@ -8,6 +8,7 @@
 """
 
 import json
+import re
 
 from ccai.agentkit.errors import ConfigurationError
 
@@ -20,7 +21,16 @@ except ImportError:
 
 # Keys containing any of these substrings (case-insensitive) are treated as
 # credential keys and their values are redacted during serialization.
-_CREDENTIAL_KEY_PATTERNS = ("credential", "secret", "password", "token")
+_CREDENTIAL_KEY_PATTERNS = ("credential", "secret", "password", "passwd", "passphrase",
+                            "authorization", "connection_string", "connectionstring")
+
+# Keys whose last word is one of these (``auth_token``, ``api_key``, ``dsn``) are
+# credential keys too.  Matching the last word keeps ``max_tokens`` and
+# ``token_usage`` readable.
+_CREDENTIAL_KEY_LAST_WORDS = ("token", "key", "dsn", "apikey", "accesskey", "privatekey")
+
+# Separators between the words of a key name.
+_KEY_WORD_SEPARATOR = re.compile(r"[^a-z0-9]+")
 
 # Placeholder string used to replace redacted credential values.
 _REDACTED_PLACEHOLDER = "[REDACTED]"
@@ -110,9 +120,10 @@ class ConfigurationSerializer:
     def _filter_credentials(self, configuration: dict) -> dict:
         """
             Recursively filters credential values from a configuration dictionary.
-            Keys containing credential-related substrings are replaced with a
-            redacted placeholder. Values that are dicts containing a '_resolved'
-            key are also replaced with the redacted placeholder.
+            Keys that name a credential (see :meth:`_is_credential_key`) are replaced
+            with a redacted placeholder. Values that are dicts containing a '_resolved'
+            key are also replaced with the redacted placeholder. Dictionaries inside
+            lists and tuples are filtered as well.
 
             :param configuration: The configuration dictionary to filter.
 
@@ -121,28 +132,61 @@ class ConfigurationSerializer:
         filtered = {}
 
         for key, value in configuration.items():
-            key_lower = key.lower()
-            is_credential_key = False
-
-            for pattern in _CREDENTIAL_KEY_PATTERNS:
-                if pattern in key_lower:
-                    is_credential_key = True
-                    break
+            is_credential_key = self._is_credential_key(str(key))
 
             if is_credential_key is True:
                 filtered[key] = _REDACTED_PLACEHOLDER
                 continue
 
-            if isinstance(value, dict):
-                if "_resolved" in value:
-                    filtered[key] = _REDACTED_PLACEHOLDER
-                else:
-                    filtered[key] = self._filter_credentials(value)
-                continue
-
-            filtered[key] = value
+            filtered[key] = self._filter_value(value)
 
         return filtered
+
+    def _filter_value(self, value):
+        """
+            Filters credential values from one configuration value.
+
+            :param value: The configuration value (dict, list, tuple or scalar).
+
+            :returns: The value with credential values redacted.
+        """
+        rtnval = value
+
+        if isinstance(value, dict):
+            if "_resolved" in value:
+                rtnval = _REDACTED_PLACEHOLDER
+            else:
+                rtnval = self._filter_credentials(value)
+        elif isinstance(value, (list, tuple)):
+            rtnval = [self._filter_value(item) for item in value]
+
+        return rtnval
+
+    def _is_credential_key(self, key: str) -> bool:
+        """
+            Determines whether a configuration key names a credential.
+
+            :param key: The configuration key.
+
+            :returns: True when the key's value must be redacted.
+        """
+        key_lower = key.lower()
+
+        is_credential_key = False
+
+        for pattern in _CREDENTIAL_KEY_PATTERNS:
+            if pattern in key_lower:
+                is_credential_key = True
+                break
+
+        if is_credential_key is False:
+            key_words = [word for word in _KEY_WORD_SEPARATOR.split(key_lower) if len(word) > 0]
+            if len(key_words) > 0:
+                last_word = key_words[-1]
+                if last_word in _CREDENTIAL_KEY_LAST_WORDS or last_word.endswith("token"):
+                    is_credential_key = True
+
+        return is_credential_key
 
     def __repr__(self) -> str:
         """

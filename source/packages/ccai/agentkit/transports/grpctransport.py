@@ -8,8 +8,8 @@
     The channel is constructed from the TransportConfiguration host and
     port fields.
 
-    TLS is supported via secure channels when the configuration options
-    include ``{"tls": True}``. Credential resolution for channel
+    A secure (TLS) channel is used unless the configuration options
+    include ``{"tls": False}``. Credential resolution for channel
     credentials is supported through the credential_references in the
     TransportConfiguration.
 
@@ -41,6 +41,8 @@ from typing import Optional
 
 from ccai.agentkit.message import Message
 from ccai.agentkit.messageenvelope import MessageEnvelope
+from ccai.agentkit.messagepattern import MessagePattern
+from ccai.agentkit.messagingerrors import MessageSerializationError
 from ccai.agentkit.messagingerrors import TransportError
 from ccai.agentkit.transport import Transport
 from ccai.agentkit.transportconfiguration import TransportConfiguration
@@ -57,8 +59,8 @@ class GrpcTransport(Transport):
 
         The transport constructs the target endpoint string from the
         TransportConfiguration host and port fields in the format
-        ``host:port``. TLS is supported via secure channels when the
-        configuration options include ``{"tls": True}``. Credential
+        ``host:port``. A secure (TLS) channel is used unless the
+        configuration options include ``{"tls": False}``. Credential
         resolution for channel credentials is supported through the
         credential_references in the TransportConfiguration.
 
@@ -115,7 +117,7 @@ class GrpcTransport(Transport):
             :returns: The gRPC target string.
         """
         config = self._configuration
-        host = config.host
+        host = config.endpoint_host
         port = config.port
 
         target = "{}:{}".format(host, port)
@@ -158,9 +160,9 @@ class GrpcTransport(Transport):
             Imports the ``grpc`` package at connect time. If the
             package is not installed, raises a TransportError.
 
-            Creates an insecure channel by default. When the
-            configuration options include ``{"tls": True}``, creates
-            a secure channel with SSL channel credentials. Credential
+            Creates a secure channel with SSL channel credentials
+            unless the configuration options include ``{"tls": False}``,
+            which creates an insecure channel. Credential
             resolution for channel credentials is supported through
             the credential_references in the TransportConfiguration.
 
@@ -187,8 +189,7 @@ class GrpcTransport(Transport):
 
             self._target = self._build_target()
 
-            options = self._configuration.options
-            use_tls = options.get("tls", False)
+            use_tls = self._configuration.use_tls
 
             if use_tls:
                 channel_credentials = self._resolve_channel_credentials()
@@ -309,11 +310,15 @@ class GrpcTransport(Transport):
 
             method = "/ccai.agentkit.messaging/Send"
 
-            self._channel.unary_unary(
+            response_bytes = self._channel.unary_unary(
                 method,
                 request_serializer=lambda x: x,
                 response_deserializer=lambda x: x
             )(body_bytes, timeout=timeout_seconds)
+
+            reply = None
+            if message.pattern is MessagePattern.REQUEST:
+                reply = self._read_in_band_reply(response_bytes, serializer, message)
 
             self._grpc_logger.info(
                 "gRPC transport message sent: name=%s, message_id=%s, "
@@ -328,7 +333,8 @@ class GrpcTransport(Transport):
                 message=message,
                 transport_name=self._name,
                 attempt_count=1,
-                delivery_status="delivered"
+                delivery_status="delivered",
+                reply=reply
             )
 
             return envelope
@@ -381,6 +387,33 @@ class GrpcTransport(Transport):
                 operation="send",
                 cause=ex
             )
+
+    def _read_in_band_reply(self, response_bytes, serializer, message: Message) -> Optional[Message]:
+        """
+            Reads the reply to a REQUEST message from the unary call's response
+            (MYT-031). An empty response means the reply arrives separately; a
+            response that is not a message is logged and ignored.
+
+            :param response_bytes: The unary call's response bytes.
+            :param serializer: The MessageSerializer used for the request.
+            :param message: The request Message.
+
+            :returns: The reply Message, or None.
+        """
+        if not isinstance(response_bytes, (bytes, bytearray)) or len(response_bytes) == 0:
+            return None
+
+        try:
+            reply_data = serializer.deserialize(bytes(response_bytes))
+            reply = Message.from_dict(reply_data)
+        except MessageSerializationError as parse_err:
+            self._grpc_logger.info(
+                "gRPC transport response is not a reply message: name=%s, message_id=%s, error=%s",
+                self._name, message.identifier, parse_err
+            )
+            return None
+
+        return reply
 
     def receive(self) -> Message:
         """

@@ -1017,7 +1017,8 @@ def test_approvalstep_execute_rejected():
 def test_approvalstep_execute_pending_with_timeout():
     """
         Verifies ApprovalStep raises ApprovalTimeoutError when
-        the request remains pending and a timeout is configured.
+        the request remains pending for the configured timeout
+        (the step waits for the timeout, so it is kept short).
     """
     gate = ApprovalGate()
     # No handler registered, so request stays pending.
@@ -1028,7 +1029,7 @@ def test_approvalstep_execute_pending_with_timeout():
         step_id="ap-004",
         name="Timeout Approval",
         description="Will timeout",
-        timeout=10.0
+        timeout=0.2
     )
 
     context = WorkflowContext(inputs={}, agent=agent)
@@ -1044,8 +1045,8 @@ def test_approvalstep_execute_pending_with_timeout():
         "ApprovalTimeoutError should be raised.")
     testbase.assert_equal(caught_error.step_id, "ap-004",
         "Error step_id should be 'ap-004'.")
-    testbase.assert_equal(caught_error.timeout, 10.0,
-        "Error timeout should be 10.0.")
+    testbase.assert_equal(caught_error.timeout, 0.2,
+        "Error timeout should be 0.2.")
 
     return
 

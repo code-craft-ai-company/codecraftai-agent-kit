@@ -13,6 +13,7 @@
 """
 
 from typing import Dict
+from typing import Optional
 
 from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.message import Message
@@ -32,6 +33,8 @@ class MessageEnvelope:
         :param transport_name: The name of the transport handling delivery.
         :param attempt_count: The number of delivery attempts. Defaults to 1.
         :param delivery_status: The delivery status string. Defaults to "pending".
+        :param reply: The reply Message the transport received in-band for a
+            request (for example in the HTTP response body), or None.
 
         :raises SemanticError: If delivery_status is not one of the valid statuses.
     """
@@ -40,7 +43,8 @@ class MessageEnvelope:
 
     def __init__(self, message: Message, transport_name: str,
                  attempt_count: int = 1,
-                 delivery_status: str = "pending") -> None:
+                 delivery_status: str = "pending",
+                 reply: Optional[Message] = None) -> None:
 
         if delivery_status not in self.VALID_STATUSES:
             errmsg = (
@@ -53,8 +57,19 @@ class MessageEnvelope:
         self._transport_name = transport_name
         self._attempt_count = attempt_count
         self._delivery_status = delivery_status
+        self._reply = reply
 
         return
+
+    @property
+    def reply(self) -> Optional[Message]:
+        """
+            The reply Message the transport received in-band for a request,
+            or None when the reply arrives separately (MYT-031).
+
+            :returns: The reply Message or None.
+        """
+        return self._reply
 
     @property
     def message(self) -> Message:

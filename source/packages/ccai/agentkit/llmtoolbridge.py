@@ -140,7 +140,10 @@ class LLMToolBridge:
             :returns: An LLMMessage with role "tool".
         """
         has_output = result.output is not None
-        if has_output is True:
+        is_failure = result.status != ToolResult.STATUS_SUCCESS
+        if has_output is True or is_failure is True:
+            # A failure carries no output, but its status and error must reach the
+            # model so it can react to the failure (MYT-308).
             content = json.dumps(result.as_dict())
         else:
             content = ""

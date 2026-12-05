@@ -13,6 +13,7 @@
 
 from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.workflowdefinition import WorkflowDefinition
+from ccai.agentkit.versionordering import version_sort_key
 
 
 class WorkflowRegistry:
@@ -78,7 +79,8 @@ class WorkflowRegistry:
             version.
 
             When version is None, returns the workflow with the
-            latest version string (lexicographic ordering).
+            latest version in semantic version order (see
+            ccai.agentkit.versionordering).
             Returns None when no matching workflow is found.
 
             :param name: The workflow name.
@@ -93,7 +95,7 @@ class WorkflowRegistry:
             return rtnval
 
         # Find all workflows with the given name and return the
-        # one with the latest version (lexicographic ordering).
+        # one with the latest version (semantic version order, MYT-697).
         candidates = [
             wf for (wf_name, wf_version), wf in self._workflows.items()
             if wf_name == name
@@ -102,7 +104,7 @@ class WorkflowRegistry:
         if len(candidates) == 0:
             return None
 
-        candidates.sort(key=lambda wf: wf.version)
+        candidates.sort(key=lambda wf: version_sort_key(wf.version))
         rtnval = candidates[-1]
         return rtnval
 

@@ -26,6 +26,7 @@ import uuid
 from typing import Optional
 
 from ccai.agentkit.message import Message
+from ccai.agentkit.messageenvelope import MessageEnvelope
 from ccai.agentkit.messagingerrors import MessageTimeoutError
 from ccai.agentkit.transport import Transport
 
@@ -113,7 +114,7 @@ class RequestResponseHandler:
 
         send_completed = False
         try:
-            transport.send(request_message)
+            envelope = transport.send(request_message)
             send_completed = True
         finally:
             if send_completed is not True:
@@ -127,6 +128,12 @@ class RequestResponseHandler:
             "timeout=%.1f",
             request_message.identifier, correlation_id, effective_timeout
         )
+
+        # A transport with a request/response protocol (HTTP, gRPC) returns the
+        # reply in-band; deliver it as the response (MYT-031).
+        in_band_reply = getattr(envelope, "reply", None) if isinstance(envelope, MessageEnvelope) else None
+        if isinstance(in_band_reply, Message):
+            self._deliver_in_band_reply(in_band_reply, correlation_id)
 
         response_received = ready_event.wait(timeout=effective_timeout)
 
@@ -162,6 +169,38 @@ class RequestResponseHandler:
         )
 
         return response_message
+
+    def _deliver_in_band_reply(self, reply: Message, correlation_id: str) -> None:
+        """
+            Delivers a reply that the transport returned in-band for a request.
+
+            The reply belongs to the request by construction; a reply without a
+            correlation identifier is given the request's, and a reply that names a
+            different correlation identifier is ignored with a warning.
+
+            :param reply: The reply Message.
+            :param correlation_id: The request's correlation identifier.
+        """
+        if reply.correlation_id is not None and reply.correlation_id != correlation_id:
+            self._logger.warning(
+                "In-band reply ignored: correlation_id='%s' does not match the request's '%s'.",
+                reply.correlation_id, correlation_id
+            )
+            return
+
+        with self._lock:
+            entry = self._pending_requests.get(correlation_id)
+
+        if entry is not None:
+            entry["response"] = reply
+            entry["event"].set()
+
+            self._logger.info(
+                "In-band response received: correlation_id='%s', response_message_id='%s'",
+                correlation_id, reply.identifier
+            )
+
+        return
 
     def handle_response(self, message: Message) -> None:
         """

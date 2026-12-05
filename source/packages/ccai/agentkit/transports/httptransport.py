@@ -31,11 +31,18 @@ from typing import Dict
 from typing import List
 from typing import Optional
 
+from ccai.agentkit.errors import ConfigurationError
 from ccai.agentkit.message import Message
 from ccai.agentkit.messageenvelope import MessageEnvelope
+from ccai.agentkit.messagepattern import MessagePattern
+from ccai.agentkit.messagingerrors import MessageSerializationError
 from ccai.agentkit.messagingerrors import TransportError
 from ccai.agentkit.transport import Transport
 from ccai.agentkit.transportconfiguration import TransportConfiguration
+
+
+# The default largest HTTP response body read as an in-band reply.
+DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class HttpTransport(Transport):
@@ -46,9 +53,10 @@ class HttpTransport(Transport):
         Uses Python's standard library urllib.request for all HTTP
         operations. The transport constructs the target URL from the
         TransportConfiguration host, port, and optional path fields.
-        TLS is supported via https:// URL scheme when the configuration
-        options include ``{"tls": True}`` or the host starts with
-        "https://".
+        TLS (https) is used unless the configuration options include
+        ``{"tls": False}`` or the host starts with "http://"; an
+        Authorization credential is refused on a cleartext connection
+        unless the option ``allow_cleartext_credentials`` is True.
 
         Configurable default headers are taken from the
         TransportConfiguration headers dictionary. Credential resolution
@@ -109,18 +117,17 @@ class HttpTransport(Transport):
             host, port, and optional path fields.
 
             The URL scheme is determined by the TLS setting in the
-            configuration options. When ``options["tls"]`` is True,
-            the scheme is "https"; otherwise it is "http".
+            configuration (TransportConfiguration.use_tls): "https"
+            unless ``options["tls"]`` is False or the host has an
+            ``http://`` prefix.
 
             :returns: The base URL string.
         """
         config = self._configuration
-        options = config.options
 
-        use_tls = options.get("tls", False)
-        scheme = "https" if use_tls else "http"
+        scheme = "https" if config.use_tls else "http"
 
-        host = config.host
+        host = config.endpoint_host
         port = config.port
         path = config.path
 
@@ -142,10 +149,7 @@ class HttpTransport(Transport):
             :returns: An ssl.SSLContext instance or None if TLS is
                 not enabled.
         """
-        options = self._configuration.options
-        use_tls = options.get("tls", False)
-
-        if not use_tls:
+        if not self._configuration.use_tls:
             return None
 
         ssl_context = ssl.create_default_context()
@@ -192,6 +196,16 @@ class HttpTransport(Transport):
 
             auth_header = self._resolve_auth_header()
             if auth_header is not None:
+                allow_cleartext = bool(
+                    self._configuration.options.get("allow_cleartext_credentials", False)
+                )
+                if not self._configuration.use_tls and not allow_cleartext:
+                    errmsg = (
+                        "HTTP transport '{}' has an authorization credential but TLS is "
+                        "disabled; the credential is not sent over cleartext HTTP. Enable "
+                        "TLS, or set the option allow_cleartext_credentials=True."
+                    ).format(self._name)
+                    raise ConfigurationError(errmsg)
                 self._default_headers["Authorization"] = auth_header
 
             self._connected = True
@@ -306,16 +320,25 @@ class HttpTransport(Transport):
             timeout_seconds = self._configuration.timeout
 
             if self._ssl_context is not None:
-                urllib.request.urlopen(
+                http_response = urllib.request.urlopen(
                     request,
                     timeout=timeout_seconds,
                     context=self._ssl_context
                 )
             else:
-                urllib.request.urlopen(
+                http_response = urllib.request.urlopen(
                     request,
                     timeout=timeout_seconds
                 )
+
+            reply = None
+            try:
+                if message.pattern is MessagePattern.REQUEST:
+                    reply = self._read_in_band_reply(http_response, serializer, message)
+            finally:
+                close_response = getattr(http_response, "close", None)
+                if close_response is not None:
+                    close_response()
 
             self._http_logger.info(
                 "HTTP transport message sent: name=%s, message_id=%s, "
@@ -330,7 +353,8 @@ class HttpTransport(Transport):
                 message=message,
                 transport_name=self._name,
                 attempt_count=1,
-                delivery_status="delivered"
+                delivery_status="delivered",
+                reply=reply
             )
 
             return envelope
@@ -394,6 +418,50 @@ class HttpTransport(Transport):
                 operation="send",
                 cause=ex
             )
+
+    def _read_in_band_reply(self, http_response, serializer, message: Message) -> Optional[Message]:
+        """
+            Reads the reply to a REQUEST message from the HTTP response body
+            (MYT-031). An empty body (for example 202 or 204) means the reply
+            arrives separately; a body that is not a message is logged and ignored.
+
+            The body is read up to the ``max_response_bytes`` transport option
+            (default 10 MiB).
+
+            :param http_response: The response returned by urlopen.
+            :param serializer: The MessageSerializer used for the request.
+            :param message: The request Message.
+
+            :returns: The reply Message, or None.
+        """
+        max_bytes = int(self._configuration.options.get("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES))
+
+        read_body = getattr(http_response, "read", None)
+        if read_body is None:
+            return None
+
+        body_bytes = read_body(max_bytes + 1)
+        if not isinstance(body_bytes, (bytes, bytearray)) or len(body_bytes) == 0:
+            return None
+
+        if len(body_bytes) > max_bytes:
+            self._http_logger.warning(
+                "HTTP transport reply ignored: name=%s, message_id=%s, the body exceeds %d bytes",
+                self._name, message.identifier, max_bytes
+            )
+            return None
+
+        try:
+            reply_data = serializer.deserialize(bytes(body_bytes))
+            reply = Message.from_dict(reply_data)
+        except MessageSerializationError as parse_err:
+            self._http_logger.info(
+                "HTTP transport response body is not a reply message: name=%s, message_id=%s, error=%s",
+                self._name, message.identifier, parse_err
+            )
+            return None
+
+        return reply
 
     def receive(self) -> Message:
         """

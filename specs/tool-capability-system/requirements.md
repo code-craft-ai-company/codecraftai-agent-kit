@@ -165,6 +165,8 @@ The Tool & Capability System extends the Core Agent Framework of the `codecrafta
 5. THE FileWriteTool SHALL accept an input schema with a required file_path string parameter, a required content string parameter, and an optional encoding string parameter with a default value of "utf-8".
 6. WHEN the FileWriteTool is executed with a valid file path and content, THE FileWriteTool SHALL write the content to the specified file path and return the number of bytes written in the output.
 7. IF the file cannot be written due to a permission error, THEN THE FileWriteTool SHALL raise a ToolExecutionError that includes the file path and the permission error detail.
+8. THE FileReadTool and FileWriteTool SHALL accept a root_directory constructor option set by the application, resolve the model-supplied file path (relative paths against the root, symbolic links resolved) and raise a ToolExecutionError for a path outside the root. WHEN no root_directory is configured, they SHALL refuse every path unless constructed with the explicit opt-out unrestricted_workspace=True.
+9. IF a file cannot be read or written because of any other operating-system, decoding or encoding error (for example the path is a directory), THEN THE FileReadTool and FileWriteTool SHALL raise a ToolExecutionError; THE FileReadTool SHALL refuse files larger than its max_read_bytes option.
 
 ### Requirement 10: Built-in HTTP Tool
 
@@ -177,6 +179,7 @@ The Tool & Capability System extends the Core Agent Framework of the `codecrafta
 3. IF the HTTP request times out, THEN THE HttpRequestTool SHALL raise a ToolExecutionError that includes the URL, method, and timeout duration.
 4. IF the HTTP request fails due to a connection error, THEN THE HttpRequestTool SHALL raise a ToolExecutionError that includes the URL and the connection error detail.
 5. THE HttpRequestTool SHALL support resolving CredentialReference names for authentication headers through `codecraftai-credentials`.
+6. THE HttpRequestTool SHALL request only http and https URLs, SHALL send resolved credentials only to the origins in its credential_origins constructor option (as headers that are not forwarded on a redirect) and refuse a request that would carry them to any other origin, SHALL refuse loopback, private and other non-public IP literals and localhost names unless constructed with allow_private_targets=True, and SHALL refuse a response body larger than its max_response_bytes option.
 
 ### Requirement 11: Built-in Shell Tool
 
@@ -184,12 +187,13 @@ The Tool & Capability System extends the Core Agent Framework of the `codecrafta
 
 #### Acceptance Criteria
 
-1. THE ShellCommandTool SHALL accept an input schema with a required command string parameter, an optional working_directory string parameter, an optional timeout_seconds float parameter with a default value of 60.0, and an optional environment dictionary parameter for additional environment variables.
+1. THE ShellCommandTool SHALL accept an input schema with a required command string parameter, an optional working_directory string parameter and an optional timeout_seconds float parameter with a default value of 60.0. Additional environment variables are a constructor option (environment) set by the application, not a tool input.
 2. WHEN the ShellCommandTool is executed with a valid command, THE ShellCommandTool SHALL return an output containing the exit code as an integer, the standard output as a string, and the standard error as a string.
 3. IF the shell command exceeds the timeout duration, THEN THE ShellCommandTool SHALL terminate the process and raise a ToolExecutionError that includes the command and timeout duration.
 4. IF the working directory does not exist, THEN THE ShellCommandTool SHALL raise a ToolExecutionError that includes the specified working directory path.
-5. THE ShellCommandTool SHALL sanitize the command input to prevent shell injection by rejecting commands that contain shell metacharacters when a safe_mode flag is set to True in the input schema.
-6. THE ShellCommandTool SHALL default the safe_mode flag to True.
+5. THE ShellCommandTool SHALL sanitize the command input to prevent shell injection by rejecting commands that contain shell metacharacters when its safe_mode constructor option is True. The safe_mode setting is not a tool input; a safe_mode input can only enable the check.
+6. THE ShellCommandTool SHALL default the safe_mode option to True.
+7. THE ShellCommandTool SHALL run only executables listed in its allowed_executables constructor option, and the child SHALL inherit only the environment variables in its allowed_environment_variables option (default: PATH, HOME, locale and temporary-directory variables), unless the application constructs it with the explicit opt-out unrestricted=True. The tool is not a sandbox.
 
 ### Requirement 12: Custom Tool Development API
 

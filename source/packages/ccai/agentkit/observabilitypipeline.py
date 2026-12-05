@@ -73,7 +73,8 @@ class ObservabilityPipeline:
         # StructuredLogger is always created
         self._logger = StructuredLogger(
             agent_id=agent_id,
-            correlation_context=self._correlation_context
+            correlation_context=self._correlation_context,
+            export_level=configuration.log_level
         )
 
         # Tracer: when tracing disabled, use sampling_rate=0.0 (no-op)
@@ -154,11 +155,14 @@ class ObservabilityPipeline:
 
     def register_log_exporter(self, exporter: LogExporter) -> None:
         """
-            Registers a LogExporter instance with the pipeline.
+            Registers a LogExporter instance with the pipeline and hands it to the
+            StructuredLogger, which exports every entry at or above the configured
+            log_level to it.
 
             :param exporter: The LogExporter instance to register.
         """
         self._log_exporters.append(exporter)
+        self._logger.register_exporter(exporter)
 
         return
 

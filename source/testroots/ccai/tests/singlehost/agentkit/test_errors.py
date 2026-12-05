@@ -5,6 +5,8 @@
     SemanticError, and LifecycleError.
 """
 
+import ccai.errors.exceptions
+
 from ccai.agentkit.errors import AgentKitError
 from ccai.agentkit.errors import ConfigurationError
 from ccai.agentkit.errors import LifecycleError
@@ -21,23 +23,29 @@ def test_agentkit_error_inherits_from_exception():
     return
 
 
-def test_configuration_error_inherits_from_agentkit_error():
+def test_configuration_error_derives_from_ccai_configuration_error():
     """
-        Verify that ConfigurationError inherits from AgentKitError.
+        Verify that ConfigurationError derives from the suite's ccai.errors ConfigurationError
+        (a BaseException) and is not an Exception, so 'except Exception' cannot swallow it.
     """
     err = ConfigurationError("config error")
-    is_agentkit_error = isinstance(err, AgentKitError)
-    assert is_agentkit_error is True, "ConfigurationError should inherit from AgentKitError"
+    is_ccai_error = isinstance(err, ccai.errors.exceptions.ConfigurationError)
+    is_exception = isinstance(err, Exception)
+    assert is_ccai_error is True, "ConfigurationError should derive from ccai.errors ConfigurationError"
+    assert is_exception is False, "ConfigurationError must not derive from Exception"
     return
 
 
-def test_semantic_error_inherits_from_agentkit_error():
+def test_semantic_error_derives_from_ccai_semantic_error():
     """
-        Verify that SemanticError inherits from AgentKitError.
+        Verify that SemanticError derives from the suite's ccai.errors SemanticError
+        (a BaseException) and is not an Exception, so 'except Exception' cannot swallow it.
     """
     err = SemanticError("semantic error")
-    is_agentkit_error = isinstance(err, AgentKitError)
-    assert is_agentkit_error is True, "SemanticError should inherit from AgentKitError"
+    is_ccai_error = isinstance(err, ccai.errors.exceptions.SemanticError)
+    is_exception = isinstance(err, Exception)
+    assert is_ccai_error is True, "SemanticError should derive from ccai.errors SemanticError"
+    assert is_exception is False, "SemanticError must not derive from Exception"
     return
 
 
@@ -170,23 +178,36 @@ def test_lifecycle_error_repr():
     return
 
 
-def test_all_errors_catchable_as_agentkit_error():
+def test_lifecycle_error_catchable_as_agentkit_error():
     """
-        Verify that all framework exceptions can be caught as AgentKitError.
+        Verify that LifecycleError can be caught as AgentKitError.
     """
-    exceptions = [
-        ConfigurationError("config"),
-        SemanticError("semantic"),
-        LifecycleError("lifecycle"),
-    ]
+    caught = False
+    try:
+        raise LifecycleError("lifecycle")
+    except AgentKitError:
+        caught = True
 
-    for exc in exceptions:
-        caught = False
+    assert caught is True, "LifecycleError should be catchable as AgentKitError"
+
+    return
+
+
+def test_configuration_and_semantic_errors_pass_through_except_exception():
+    """
+        Verify that ConfigurationError and SemanticError pass through an 'except Exception'
+        handler (coding standard rule 7).
+    """
+    for exc in (ConfigurationError("config"), SemanticError("semantic")):
+        passed_through = False
         try:
-            raise exc
-        except AgentKitError:
-            caught = True
+            try:
+                raise exc
+            except Exception:
+                pass
+        except BaseException as outer:
+            passed_through = outer is exc
 
-        assert caught is True, "{} should be catchable as AgentKitError".format(type(exc).__name__)
+        assert passed_through is True, "{} was swallowed by 'except Exception'".format(type(exc).__name__)
 
     return

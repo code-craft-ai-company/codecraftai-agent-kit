@@ -634,7 +634,7 @@ def test_load_from_environment_reads_prefixed_variables():
         Verify that load_from_environment reads environment variables with
         the given prefix and strips the prefix.
     """
-    env_key = "TESTCFG_APP_NAME"
+    env_key = "TESTCFG_APP__NAME"
     env_value = "env-app"
     original_value = os.environ.get(env_key)
 
@@ -646,7 +646,7 @@ def test_load_from_environment_reads_prefixed_variables():
 
         result = manager.get("app.name")
         assert result == env_value, \
-            "load_from_environment should read prefixed env vars and convert underscores to dots"
+            "load_from_environment should read prefixed env vars and convert '__' to nesting dots"
     finally:
         if original_value is not None:
             os.environ[env_key] = original_value
@@ -693,10 +693,8 @@ def test_reload_re_reads_file_layer():
     """
         Verify that reload re-reads a file-based layer and picks up changes.
 
-        The reload method uses the layer name as the file path. Since
-        load_from_file stores os.path.basename as the layer name, we
-        create the temp file in the current working directory so the
-        basename resolves correctly during reload.
+        The reload method re-reads the absolute path recorded by load_from_file
+        (MYT-305), so the file location does not depend on the working directory.
     """
     initial_data = {"setting": "initial"}
     tmp_filename = "_test_reload_config.json"

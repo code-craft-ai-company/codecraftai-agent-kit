@@ -19,6 +19,7 @@
 
 import logging
 import os
+import threading
 import time
 import uuid
 
@@ -134,6 +135,7 @@ class WorkflowExecutor:
         execution_id = str(uuid.uuid4())
         context = WorkflowContext(inputs=inputs, agent=agent)
         context.set_metadata("workflow_name", workflow.name)
+        context.set_metadata("workflow_version", workflow.version)
         context.set_metadata("execution_id", execution_id)
 
         agent_id = getattr(agent, "identifier", None) if agent is not None else None
@@ -390,6 +392,13 @@ class WorkflowExecutor:
             step_results.append(step_result)
             completed_step_ids.add(step_id)
             steps_since_checkpoint += 1
+
+            if step_result.status == StepExecutionStatus.PENDING_APPROVAL:
+                completed_step_ids.discard(step_id)
+                return self._build_paused_result(
+                    workflow, step_results, start_time, context,
+                    step_id, completed_step_ids, execution_id
+                )
 
             if not step_result.is_success:
                 return self._build_failed_result(
@@ -656,9 +665,11 @@ class WorkflowExecutor:
         last_result = None
 
         for attempt in range(max_attempts):
+            step_error = None
             try:
                 result = step.execute(context)
             except Exception as ex:
+                step_error = ex
                 step_duration = time.monotonic() - step_start
                 self._logger.warning(
                     "Step execution fails: workflow='%s', "
@@ -678,12 +689,24 @@ class WorkflowExecutor:
             if result.is_success:
                 break
 
-            # Check if we should retry.
+            if result.status == StepExecutionStatus.PENDING_APPROVAL:
+                # Waiting for an approval is not a failure and is not retried.
+                break
+
+            # Check if we should retry.  The retry policy is asked about the
+            # exception the step raised, so its retryable_exceptions filter works
+            # (MYT-032).  A FAILED result returned without an exception is retried
+            # only when the policy has no exception filter.
             if retry_policy is not None and attempt < max_attempts - 1:
-                # Create a synthetic exception for the retry policy
-                # check.
-                synthetic_error = Exception(result.error or "Step failed")
-                if retry_policy.should_retry(synthetic_error, attempt):
+                if step_error is not None:
+                    should_retry = retry_policy.should_retry(step_error, attempt)
+                else:
+                    retryable_exceptions = getattr(retry_policy, "retryable_exceptions", None)
+                    has_filter = retryable_exceptions is not None and len(retryable_exceptions) > 0
+                    should_retry = (not has_filter) and retry_policy.should_retry(
+                        Exception(result.error or "Step failed"), attempt)
+
+                if should_retry:
                     delay = retry_policy.get_delay(attempt)
                     time.sleep(delay)
                     step_start = time.monotonic()
@@ -804,6 +827,11 @@ class WorkflowExecutor:
 
         all_success = True
 
+        # Set when a branch fails: branches that have not started are cancelled and
+        # running branches stop before their next step.  Every future is still
+        # drained, so the steps that did run are recorded in the result (MYT-696).
+        stop_event = threading.Event()
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {}
 
@@ -811,11 +839,14 @@ class WorkflowExecutor:
                 future = executor.submit(
                     self._execute_branch,
                     workflow, branch_steps, context, execution_id,
-                    traversed_snapshot
+                    traversed_snapshot, stop_event
                 )
                 futures[future] = branch_steps
 
             for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+
                 try:
                     branch_results, branch_traversed_edges = future.result()
                 except (WorkflowDefinitionError, WorkflowExecutionError):
@@ -823,6 +854,7 @@ class WorkflowExecutor:
                     # evaluated. That is a problem with the workflow
                     # definition, not a step failure, so let it propagate as
                     # it does from the main execution loop.
+                    stop_event.set()
                     for other_future in futures:
                         if other_future is not future:
                             other_future.cancel()
@@ -834,11 +866,12 @@ class WorkflowExecutor:
                         "error='%s'.",
                         workflow.name, str(ex)
                     )
-                    # Cancel remaining futures.
+                    # Stop the remaining branches, keep draining their futures.
+                    stop_event.set()
                     for other_future in futures:
                         if other_future is not future:
                             other_future.cancel()
-                    break
+                    continue
 
                 traversed_edges.update(branch_traversed_edges)
 
@@ -853,14 +886,12 @@ class WorkflowExecutor:
 
                     if not br.is_success:
                         all_success = False
-                        # Cancel remaining futures.
+                        # Stop the remaining branches, keep draining their futures.
+                        stop_event.set()
                         for other_future in futures:
                             if other_future is not future:
                                 other_future.cancel()
                         break
-
-                if not all_success:
-                    break
 
         if all_success:
             self._logger.info(
@@ -913,7 +944,8 @@ class WorkflowExecutor:
                         branch_steps: list,
                         context: WorkflowContext,
                         execution_id: str,
-                        traversed_snapshot: frozenset) -> Tuple[list, Set[EdgeKey]]:
+                        traversed_snapshot: frozenset,
+                        stop_event: Optional[threading.Event] = None) -> Tuple[list, Set[EdgeKey]]:
         """
             Executes a sequence of steps in a single branch.
 
@@ -930,6 +962,8 @@ class WorkflowExecutor:
             :param execution_id: The execution identifier.
             :param traversed_snapshot: The keys of the edges traversed
                 before the branches were started.
+            :param stop_event: Optional event set when another branch
+                failed; the branch stops before its next step.
 
             :returns: A tuple of the list of StepResult objects for the
                 branch and the set of edge keys traversed so far,
@@ -945,6 +979,9 @@ class WorkflowExecutor:
         branch_traversed_edges = set(traversed_snapshot)
 
         for step_id in branch_steps:
+            if stop_event is not None and stop_event.is_set():
+                break
+
             step = workflow.get_step(step_id)
 
             should_execute = self._should_execute_step(
@@ -1094,6 +1131,52 @@ class WorkflowExecutor:
             step_results=step_results,
             duration=duration,
             error=error
+        )
+        return result
+
+    def _build_paused_result(self, workflow: WorkflowDefinition,
+                             step_results: list,
+                             start_time: float,
+                             context: WorkflowContext,
+                             pending_step_id: str,
+                             completed_step_ids: set,
+                             execution_id: str) -> WorkflowResult:
+        """
+            Builds a WorkflowResult with PAUSED status for a workflow that waits for
+            an approval, and saves a checkpoint (when a checkpoint manager is
+            configured) so the execution can be resumed at the pending step (MYT-030).
+
+            :param workflow: The WorkflowDefinition.
+            :param step_results: The accumulated step results.
+            :param start_time: The monotonic start time.
+            :param context: The WorkflowContext.
+            :param pending_step_id: The ID of the step waiting for approval.
+            :param completed_step_ids: The set of completed step IDs.
+            :param execution_id: The execution identifier.
+
+            :returns: A WorkflowResult with PAUSED status.
+        """
+        if self._checkpoint_manager is not None:
+            self._checkpoint_manager.save_checkpoint(
+                execution_id=execution_id,
+                context=context,
+                completed_step_ids=completed_step_ids,
+                current_step_id=pending_step_id
+            )
+
+        duration = time.monotonic() - start_time
+
+        self._logger.info(
+            "Workflow execution paused for approval: workflow='%s', "
+            "execution_id='%s', step_id='%s'.",
+            workflow.name, execution_id, pending_step_id
+        )
+
+        result = WorkflowResult(
+            workflow_name=workflow.name,
+            status=WorkflowExecutionStatus.PAUSED,
+            step_results=step_results,
+            duration=duration
         )
         return result
 

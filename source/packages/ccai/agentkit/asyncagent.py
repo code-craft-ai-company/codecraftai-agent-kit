@@ -17,6 +17,7 @@ from typing import Optional
 from ccai.agentkit.agent import Agent
 from ccai.agentkit.agentconfiguration import AgentConfiguration
 from ccai.agentkit.concurrencymodel import ConcurrencyModel
+from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.lifecyclestate import LifecycleState
 from ccai.agentkit.transitionrecord import TransitionRecord
 
@@ -175,13 +176,17 @@ class AsyncAgent(Agent):
             loop = None
 
         if loop is not None and loop.is_running():
-            # We are inside a running event loop; create a task
-            # The caller must await this or use the event loop to complete it
-            asyncio.ensure_future(coroutine)
-            # If we are in a sync context within an async loop, we cannot block.
-            # This path is for when the sync method is called from async code.
-            return
-        else:
-            asyncio.run(coroutine)
+            # A synchronous lifecycle call cannot block inside a running event loop, and
+            # scheduling the coroutine without awaiting it would return before the
+            # transition happened and hide its errors (MYT-300).
+            coroutine_name = getattr(getattr(coroutine, "cr_code", None), "co_name", "the async_* method")
+            coroutine.close()
+            errmsg = (
+                "A synchronous agent lifecycle method was called inside a running event loop; "
+                "await {}() instead.".format(coroutine_name)
+            )
+            raise SemanticError(errmsg)
+
+        asyncio.run(coroutine)
 
         return

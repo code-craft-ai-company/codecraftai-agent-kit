@@ -398,7 +398,46 @@ class WorkflowDefinition:
                           "converge at join '{}'".format(fork_id, join_id))
                 raise WorkflowDefinitionError(self._name, detail)
 
+        # Each branch runs its own steps; a step shared by two branches would run
+        # once per branch, so branches must not converge before the join (MYT-316).
+        step_owner = {}
+        for branch_start in outgoing_from_fork:
+            for branch_step_id in self._collect_steps_before(branch_start, join_id, adjacency):
+                other_start = step_owner.get(branch_step_id)
+                if other_start is not None and other_start != branch_start:
+                    detail = ("ParallelBranch branches from fork '{}' starting at '{}' and '{}' "
+                              "share step '{}' before join '{}'; branches must not converge "
+                              "before the join step".format(
+                                  fork_id, other_start, branch_start, branch_step_id, join_id))
+                    raise WorkflowDefinitionError(self._name, detail)
+                step_owner[branch_step_id] = branch_start
+
         return
+
+    def _collect_steps_before(self, start_id: str, join_id: str, adjacency: dict) -> set:
+        """
+            Collects the steps reachable from the start step without passing through
+            the join step.
+
+            :param start_id: The branch start step identifier.
+            :param join_id: The join step identifier (not included).
+            :param adjacency: The step adjacency dictionary.
+
+            :returns: The set of step identifiers of the branch.
+        """
+        branch_steps = set()
+        queue = deque([start_id])
+
+        while len(queue) > 0:
+            current = queue.popleft()
+            if current == join_id or current in branch_steps:
+                continue
+
+            branch_steps.add(current)
+            for target_id in adjacency.get(current, []):
+                queue.append(target_id)
+
+        return branch_steps
 
     def _can_reach(self, start_id: str, target_id: str, adjacency: dict) -> bool:
         """
@@ -651,7 +690,9 @@ class WorkflowDefinition:
 
             When a step_type_registry is provided, it is used to
             reconstruct WorkflowStep subclasses by looking up the
-            step_type string in the registry. When no registry is
+            step_type string in the registry; a step type the registry
+            does not contain raises WorkflowDefinitionError, except the
+            explicit 'passthrough' type (MYT-206). When no registry is
             provided, a _PassthroughStep is created for each step
             to enable round-trip serialization.
 
@@ -661,6 +702,8 @@ class WorkflowDefinition:
                 step type strings to WorkflowStep subclass factories.
 
             :returns: A WorkflowDefinition instance.
+            :raises: WorkflowDefinitionError for a step type that the
+                step_type_registry does not contain.
         """
         name = data["name"]
         version = data["version"]
@@ -677,6 +720,12 @@ class WorkflowDefinition:
             if step_type_registry is not None and step_type in step_type_registry:
                 factory = step_type_registry[step_type]
                 step = factory(step_id=step_id, step_info=step_info)
+            elif step_type_registry is not None and step_type != "passthrough":
+                errmsg = (
+                    "Step '{}' has step_type '{}', which the step_type_registry does not "
+                    "contain (registered types: {})."
+                ).format(step_id, step_type, sorted(step_type_registry.keys()))
+                raise WorkflowDefinitionError(name, errmsg)
             else:
                 step = _PassthroughStep(
                     step_id=step_id,

@@ -13,11 +13,15 @@
 
 import logging
 import os
+
+from datetime import datetime
+from datetime import timezone
 from typing import Optional
 
 from ccai.agentkit.embeddingprovider import EmbeddingProvider
 from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.expirationpolicy import ExpirationPolicy
+from ccai.agentkit.identifierfilename import identifier_json_filename
 from ccai.agentkit.memoryentry import MemoryEntry
 from ccai.agentkit.memoryerrors import MemoryStoreError
 from ccai.agentkit.memoryindex import MemoryIndex
@@ -119,8 +123,9 @@ class FileMemoryStore(MemoryStore):
             :param identifier: The entry identifier.
 
             :returns: The full file path string.
+            :raises: SemanticError when the identifier is not a safe file name (MYT-659).
         """
-        filename = "{}.json".format(identifier)
+        filename = identifier_json_filename(identifier)
         rtnval = os.path.join(self._directory_path, filename)
         return rtnval
 
@@ -133,11 +138,17 @@ class FileMemoryStore(MemoryStore):
             :raises: MemoryStoreError on I/O failure.
         """
         filepath = self._entry_filepath(identifier=entry.identifier)
+        temp_filepath = filepath + ".tmp"
         try:
             json_str = entry.to_json()
-            with open(filepath, "w", encoding="utf-8") as fh:
+            # Write a temporary file and replace, so an interrupted write does not
+            # leave a truncated entry file that stops the store from loading (MYT-309).
+            with open(temp_filepath, "w", encoding="utf-8") as fh:
                 fh.write(json_str)
+            os.replace(temp_filepath, filepath)
         except Exception as exc:
+            if os.path.exists(temp_filepath):
+                os.remove(temp_filepath)
             raise MemoryStoreError(
                 store_name=self._store_name,
                 operation="store",
@@ -175,6 +186,8 @@ class FileMemoryStore(MemoryStore):
             :raises: SemanticError if a MemoryEntry with the same identifier already exists.
             :raises: MemoryStoreError on I/O failure.
         """
+        self._maybe_cleanup_expired()
+
         if self._index.contains(identifier=entry.identifier):
             errmsg = "A MemoryEntry with identifier {!r} already exists in store {!r}.".format(
                 entry.identifier, self._store_name
@@ -183,8 +196,15 @@ class FileMemoryStore(MemoryStore):
 
         entry = self._apply_expiration_policy(entry=entry)
         entry = self._generate_embedding_if_needed(entry=entry)
-        self._write_entry_file(entry=entry)
+
+        # Index first, so an entry the index rejects is never written (MYT-309).
+        self._entry_filepath(identifier=entry.identifier)
         self._index.add(entry=entry)
+        try:
+            self._write_entry_file(entry=entry)
+        except MemoryStoreError:
+            self._index.remove(identifier=entry.identifier)
+            raise
 
         logger.info(
             "FileMemoryStore %r stored entry %r with scope %s.",
@@ -194,15 +214,27 @@ class FileMemoryStore(MemoryStore):
         rtnval = entry
         return rtnval
 
+    def _entries_for_cleanup(self) -> list:
+        """
+            Returns every stored entry, expired entries included.
+
+            :returns: A list of MemoryEntry objects.
+        """
+        rtnval = list(self._index._entries.values())
+        return rtnval
+
     def retrieve(self, identifier: str) -> Optional[MemoryEntry]:
         """
             Retrieves a MemoryEntry by identifier from the in-memory index.
 
             :param identifier: The entry identifier.
 
-            :returns: The MemoryEntry, or None if not found.
+            :returns: The MemoryEntry, or None if not found or expired.
         """
         rtnval = self._index.get(identifier=identifier)
+        if rtnval is not None and rtnval.is_expired():
+            # Expired entries are not returned (MYT-310).
+            rtnval = None
         return rtnval
 
     def search(self, query: MemoryQuery) -> MemoryQueryResult:
@@ -214,7 +246,8 @@ class FileMemoryStore(MemoryStore):
 
             :param query: The MemoryQuery with filter criteria.
 
-            :returns: A MemoryQueryResult with matching entries.
+            :returns: A MemoryQueryResult with matching entries; expired entries
+                are not returned.
             :raises: MemoryStoreError if semantic search is requested without an EmbeddingProvider.
         """
         query_embedding = None
@@ -230,7 +263,10 @@ class FileMemoryStore(MemoryStore):
                 )
             query_embedding = self._embedding_provider.embed(text=query.semantic_text)
 
-        rtnval = self._index.search(query=query, query_embedding=query_embedding)
+        self._maybe_cleanup_expired()
+
+        rtnval = self._index.search(query=query, query_embedding=query_embedding,
+                                    reference_time=datetime.now(timezone.utc))
 
         logger.info(
             "FileMemoryStore %r search returned %d entries.",

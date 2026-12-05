@@ -9,9 +9,10 @@
     invocation. If the request is approved, a StepResult with
     COMPLETED status and the approval metadata is returned. If
     the request is rejected, a StepResult with FAILED status and
-    the rejection reason is returned. If the request remains
-    pending and a timeout is configured, an ApprovalTimeoutError
-    is raised. If the request remains pending with no timeout, a
+    the rejection reason is returned. If the request is pending
+    and a timeout is configured, the step waits up to the timeout
+    for an approval or rejection and then raises an
+    ApprovalTimeoutError. If the request remains pending with no timeout, a
     StepResult with PENDING_APPROVAL status is returned.
 
     .. module:: ccai.agentkit.steps.approvalstep
@@ -46,8 +47,9 @@ class ApprovalStep(WorkflowStep):
         If a registered ApprovalHandler immediately approves or
         rejects the request during creation, the step returns a
         StepResult reflecting that resolution. If the request
-        remains pending and a timeout is configured, an
-        ApprovalTimeoutError is raised. If the request remains
+        is pending and a timeout is configured, the step waits up
+        to the timeout for an approval or rejection (given by any
+        thread) and raises an ApprovalTimeoutError when none came. If the request remains
         pending with no timeout, a StepResult with
         PENDING_APPROVAL status is returned to signal that the
         workflow should pause.
@@ -118,6 +120,7 @@ class ApprovalStep(WorkflowStep):
             - If "rejected", returns a StepResult with FAILED
               status and the rejection reason in the error field.
             - If still "pending" and a timeout is configured,
+              waits up to the timeout for a resolution, then
               raises an ApprovalTimeoutError.
             - If still "pending" with no timeout, returns a
               StepResult with PENDING_APPROVAL status.
@@ -176,11 +179,18 @@ class ApprovalStep(WorkflowStep):
 
         request_id = request.identifier
 
-        # After handler invocation, check the resolved status.
-        # The ApprovalGate stores the updated request internally
-        # under the same identifier. Retrieve the current state
-        # from the gate's internal store.
-        current_request = approval_gate._pending_requests.get(request_id, request)
+        # After handler invocation, check the resolved status.  When the
+        # request is still pending and a timeout is configured, wait for an
+        # asynchronous approval or rejection up to the timeout (MYT-030).
+        current_request = approval_gate.get_request(request_id)
+        if current_request is None:
+            current_request = request
+
+        if current_request.status == "pending" and self._timeout is not None:
+            waited_request = approval_gate.wait_for_resolution(request_id, self._timeout)
+            if waited_request is not None:
+                current_request = waited_request
+
         current_status = current_request.status
 
         if current_status == "approved":
@@ -220,7 +230,7 @@ class ApprovalStep(WorkflowStep):
             )
             return result
 
-        # Request is still pending
+        # Request is still pending after waiting for the timeout
         if self._timeout is not None:
             self._logger.warning(
                 "ApprovalStep '%s' timed out for request '%s' after %s seconds.",

@@ -926,8 +926,8 @@ class GcpMessagingService(MessagingService):
 
             :param queue_name: Name of the Pub/Sub subscription.
             :param max_count: Maximum number of messages to receive.
-            :param wait_time: Optional wait time in seconds (not directly
-                used by pull, but recorded for consistency).
+            :param wait_time: Optional wait time in seconds, passed to pull as
+                the request timeout (how long the pull waits for messages).
 
             :returns: A list of QueueMessage objects.
             :raises: MessagingError
@@ -938,10 +938,14 @@ class GcpMessagingService(MessagingService):
                 self._project_id, queue_name
             )
 
-            response = subscriber.pull(
-                subscription=subscription_path,
-                max_messages=max_count
-            )
+            pull_kwargs = {
+                "subscription": subscription_path,
+                "max_messages": max_count
+            }
+            if wait_time is not None:
+                pull_kwargs["timeout"] = wait_time
+
+            response = subscriber.pull(**pull_kwargs)
 
             received_messages = getattr(response, "received_messages", [])
             messages = []
@@ -1034,9 +1038,12 @@ class GcpMessagingService(MessagingService):
 
     def create_queue(self, queue_name: str) -> None:
         """
-            Creates a GCP Pub/Sub topic.
+            Creates a GCP Pub/Sub topic and a subscription of the same name
+            attached to it, from which receive_messages pulls. Pub/Sub only
+            delivers messages to subscriptions that exist when a message is
+            published, so the queue is not usable without one (MYT-029).
 
-            :param queue_name: Name of the topic to create.
+            :param queue_name: Name of the topic and subscription to create.
 
             :raises: MessagingError
         """
@@ -1046,6 +1053,12 @@ class GcpMessagingService(MessagingService):
                 self._project_id, queue_name
             )
             publisher.create_topic(name=topic_path)
+
+            subscriber = self._get_subscriber()
+            subscription_path = "projects/{}/subscriptions/{}".format(
+                self._project_id, queue_name
+            )
+            subscriber.create_subscription(name=subscription_path, topic=topic_path)
 
         except MessagingError:
             raise
@@ -1069,13 +1082,20 @@ class GcpMessagingService(MessagingService):
 
     def delete_queue(self, queue_name: str) -> None:
         """
-            Removes a GCP Pub/Sub topic.
+            Removes the GCP Pub/Sub subscription and topic that create_queue
+            created.
 
-            :param queue_name: Name of the topic to remove.
+            :param queue_name: Name of the topic and subscription to remove.
 
             :raises: MessagingError
         """
         try:
+            subscriber = self._get_subscriber()
+            subscription_path = "projects/{}/subscriptions/{}".format(
+                self._project_id, queue_name
+            )
+            subscriber.delete_subscription(subscription=subscription_path)
+
             publisher = self._get_publisher()
             topic_path = "projects/{}/topics/{}".format(
                 self._project_id, queue_name

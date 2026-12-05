@@ -11,12 +11,20 @@
     The serializer is constructed with a message_type parameter that
     specifies the expected Protobuf message class for deserialization.
 
+    DEPRECATED (MYT-695): the 'protobuf' message format cannot carry agent
+    messages, because transports serialize the message dictionary
+    (Message.as_dict) and this serializer only accepts Protobuf message
+    objects. Constructing the serializer emits a DeprecationWarning; it will be
+    removed in a future release. Use the 'json' format for agent messages.
+
     .. module:: ccai.agentkit.protobufmessageserializer
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: Protobuf serialization implementation for message payloads.
 
     Requirements: 9.7, 9.11
 """
+
+import warnings
 
 from ccai.agentkit.messageserializer import MessageSerializer
 from ccai.agentkit.messagingerrors import MessageSerializationError
@@ -41,6 +49,8 @@ class ProtobufMessageSerializer(MessageSerializer):
         :param message_type: The expected Protobuf message class used
             for deserialization. Must be a subclass of
             google.protobuf.message.Message.
+
+        Deprecated: see the module documentation (MYT-695).
     """
 
     def __init__(self, message_type=None) -> None:
@@ -49,6 +59,13 @@ class ProtobufMessageSerializer(MessageSerializer):
                 "The 'protobuf' package is required for ProtobufMessageSerializer. "
                 "Install it with: pip install protobuf"
             )
+
+        warnings.warn(
+            "ProtobufMessageSerializer is deprecated: the 'protobuf' format cannot carry agent "
+            "messages (transports serialize message dictionaries). Use the 'json' format.",
+            DeprecationWarning,
+            stacklevel=2
+        )
 
         super().__init__(format_name="protobuf", content_type="application/x-protobuf")
         self._message_type = message_type
@@ -81,6 +98,11 @@ class ProtobufMessageSerializer(MessageSerializer):
             detail = "Object of type '{}' is not a Protobuf message".format(
                 object_type
             )
+            if isinstance(obj, dict):
+                detail = detail + (
+                    "; the deprecated 'protobuf' format cannot carry agent messages, "
+                    "use the 'json' format"
+                )
             raise MessageSerializationError(
                 format_name="protobuf",
                 direction="serialize",

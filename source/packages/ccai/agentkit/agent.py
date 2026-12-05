@@ -8,6 +8,7 @@
 
 import abc
 import logging
+import math
 import os
 import threading
 import time
@@ -17,6 +18,8 @@ from typing import Dict
 from typing import List
 from typing import Optional
 
+from ccai.agentkit.agentkitfactoryprotocol import ExtensionSupportNotInstalledError
+from ccai.agentkit.agentkitfactoryprotocol import query_agentkit_extensions
 from ccai.agentkit.agentconfiguration import AgentConfiguration
 from ccai.agentkit.agentidentity import AgentIdentity
 from ccai.agentkit.agentregistry import AgentRegistry
@@ -101,6 +104,26 @@ DEFAULT_RECEIVE_POLL_INTERVAL = 0.05
 # The number of seconds stop_receiving waits for a receive loop thread to end.
 DEFAULT_RECEIVE_STOP_TIMEOUT = 5.0
 
+# The number of characters counted as one token by the default token estimate.
+DEFAULT_CHARACTERS_PER_TOKEN = 3
+
+
+def estimate_token_count(text: str) -> int:
+    """
+        The default token counter of the agent's context window: a conservative
+        estimate of one token per DEFAULT_CHARACTERS_PER_TOKEN characters (and never
+        fewer tokens than words), so text without spaces such as minified JSON is not
+        counted as a single token (MYT-692).
+
+        :param text: The text to count.
+
+        :returns: The estimated number of tokens.
+    """
+    word_count = len(text.split())
+    character_estimate = math.ceil(len(text) / DEFAULT_CHARACTERS_PER_TOKEN)
+    rtnval = max(word_count, character_estimate)
+    return rtnval
+
 
 class Agent(abc.ABC):
     """
@@ -112,9 +135,11 @@ class Agent(abc.ABC):
         start, pause, resume, stop, and reset.
 
         :param configuration: The AgentConfiguration for this agent.
+        :param credential_resolver: Optional credential resolution service handed to the
+            agent's ToolExecutor, so tools that declare credential_names can run.
     """
 
-    def __init__(self, configuration: AgentConfiguration) -> None:
+    def __init__(self, configuration: AgentConfiguration, credential_resolver=None) -> None:
         self._configuration: AgentConfiguration = configuration
         self._identity: AgentIdentity = self._create_identity_from_config(configuration)
         self._state_machine: AgentStateMachine = AgentStateMachine()
@@ -147,13 +172,14 @@ class Agent(abc.ABC):
         self._debug_session = None
 
         self._tool_registry = ToolRegistry()
-        self._tool_executor = ToolExecutor()
+        self._tool_executor = ToolExecutor(credential_resolver=credential_resolver)
         self._tool_chain_executor = ToolChainExecutor(tool_executor=self._tool_executor)
 
         self._llm_provider_registry = LLMProviderRegistry()
         self._cost_tracker = CostTracker()
 
         self._memory_store: Optional[MemoryStore] = None
+        self._token_counter: Callable[[str], int] = estimate_token_count
         self._memory_store_registry: MemoryStoreRegistry = MemoryStoreRegistry()
         self._context_window: Optional[ContextWindow] = None
         self._memory_configuration: Optional[MemoryConfiguration] = None
@@ -185,10 +211,38 @@ class Agent(abc.ABC):
                 configuration=platform_config
             )
 
-        AgentRegistry.instance().register(self)
-
         self._initialize_observability()
 
+        # Register last, so a failure earlier in the constructor does not leave a
+        # half-built agent in the registry (MYT-297).
+        AgentRegistry.instance().register(self)
+
+        return
+
+    def set_token_counter(self, token_counter: Callable[[str], int]) -> None:
+        """
+            Sets the callable the context window uses to count the tokens of a text,
+            for example a tokenizer of the model in use.  It takes effect when the
+            agent's memory is initialized.
+
+            :param token_counter: A callable that accepts a string and returns its token count.
+        """
+        if token_counter is None:
+            errmsg = "Agent.set_token_counter requires a callable token counter."
+            raise SemanticError(errmsg)
+
+        self._token_counter = token_counter
+        return
+
+    def set_credential_resolver(self, credential_resolver) -> None:
+        """
+            Sets the credential resolution service used by the agent's ToolExecutor, so
+            tools that declare credential_names can run.
+
+            :param credential_resolver: The credential resolution service, or None.
+        """
+        self._tool_executor = ToolExecutor(credential_resolver=credential_resolver)
+        self._tool_chain_executor = ToolChainExecutor(tool_executor=self._tool_executor)
         return
 
     @staticmethod
@@ -929,9 +983,7 @@ class Agent(abc.ABC):
             implementation to set up tools.
         """
         try:
-            from ccai.extension import ExtensionPoint
-            extension_point = ExtensionPoint("ccai.agentkit.tools")
-            discovered_tools = extension_point.query()
+            discovered_tools = query_agentkit_extensions("ccai.agentkit.tools")
 
             for tool_entry in discovered_tools:
                 try:
@@ -957,7 +1009,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping tool plugin discovery "
                 "for agent '%s'",
@@ -1003,7 +1055,7 @@ class Agent(abc.ABC):
             registers a default JsonMessageSerializer when no
             MessagingConfiguration is provided, and discovers Transport
             and MessageSerializer plugins from codecraftai-extension
-            ExtensionPoint entries.
+            extension point entries (see ccai.agentkit.agentkitfactoryprotocol).
 
             Subclasses should call this method during their initialize()
             implementation to set up messaging.
@@ -1031,9 +1083,7 @@ class Agent(abc.ABC):
 
         # Discover and register Transport plugins
         try:
-            from ccai.extension import ExtensionPoint
-            transport_extension_point = ExtensionPoint("ccai.agentkit.transports")
-            discovered_transports = transport_extension_point.query()
+            discovered_transports = query_agentkit_extensions("ccai.agentkit.transports")
 
             for transport_entry in discovered_transports:
                 try:
@@ -1060,7 +1110,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping transport plugin "
                 "discovery for agent '%s'",
@@ -1075,9 +1125,7 @@ class Agent(abc.ABC):
 
         # Discover and register MessageSerializer plugins
         try:
-            from ccai.extension import ExtensionPoint
-            serializer_extension_point = ExtensionPoint("ccai.agentkit.message_serializers")
-            discovered_serializers = serializer_extension_point.query()
+            discovered_serializers = query_agentkit_extensions("ccai.agentkit.message_serializers")
 
             for serializer_entry in discovered_serializers:
                 try:
@@ -1103,7 +1151,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping message serializer plugin "
                 "discovery for agent '%s'",
@@ -1254,9 +1302,7 @@ class Agent(abc.ABC):
             Logs WARNING and skips on name-model conflict.
         """
         try:
-            from ccai.extension import ExtensionPoint
-            extension_point = ExtensionPoint("ccai.agentkit.llm_providers")
-            discovered_providers = extension_point.query()
+            discovered_providers = query_agentkit_extensions("ccai.agentkit.llm_providers")
 
             for provider_entry in discovered_providers:
                 try:
@@ -1286,7 +1332,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping LLM provider plugin "
                 "discovery for agent '%s'",
@@ -1373,7 +1419,7 @@ class Agent(abc.ABC):
             self._context_window = ContextWindow(
                 max_tokens=max_tokens,
                 strategy=strategy,
-                token_counter=lambda text: len(text.split()),
+                token_counter=self._token_counter,
             )
         else:
             self._memory_store = InMemoryStore(store_name="primary")
@@ -1381,7 +1427,7 @@ class Agent(abc.ABC):
             self._context_window = ContextWindow(
                 max_tokens=4096,
                 strategy=ContextWindowStrategy.FIFO,
-                token_counter=lambda text: len(text.split()),
+                token_counter=self._token_counter,
             )
 
         self._memory_store_registry = MemoryStoreRegistry()
@@ -1405,9 +1451,7 @@ class Agent(abc.ABC):
             Logs WARNING on store name conflict and skips.
         """
         try:
-            from ccai.extension import ExtensionPoint
-            extension_point = ExtensionPoint("ccai.agentkit.memory_backends")
-            discovered_stores = extension_point.query()
+            discovered_stores = query_agentkit_extensions("ccai.agentkit.memory_backends")
 
             for store_entry in discovered_stores:
                 try:
@@ -1433,7 +1477,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping memory backend plugin "
                 "discovery for agent '%s'",
@@ -1478,7 +1522,7 @@ class Agent(abc.ABC):
             WorkflowConfiguration. If no WorkflowConfiguration is provided,
             defaults to a WorkflowConfiguration with default values.
 
-            Queries the "ccai.agentkit.workflow_steps" ExtensionPoint
+            Queries the "ccai.agentkit.workflow_steps" extension point
             and registers all discovered WorkflowStep types.
 
             Subclasses should call this method during their initialize()
@@ -1502,11 +1546,9 @@ class Agent(abc.ABC):
             self._identity.identifier,
         )
 
-        # Discover workflow step plugins via ExtensionPoint
+        # Discover workflow step plugins via the agent kit extension point
         try:
-            from ccai.extension import ExtensionPoint
-            extension_point = ExtensionPoint("ccai.agentkit.workflow_steps")
-            discovered_steps = extension_point.query()
+            discovered_steps = query_agentkit_extensions("ccai.agentkit.workflow_steps")
 
             for step_entry in discovered_steps:
                 try:
@@ -1525,7 +1567,7 @@ class Agent(abc.ABC):
                         str(plugin_err),
                     )
 
-        except ImportError:
+        except ExtensionSupportNotInstalledError:
             self._logger.info(
                 "codecraftai-extension not available; skipping workflow step plugin "
                 "discovery for agent '%s'.",
@@ -1721,9 +1763,11 @@ class Agent(abc.ABC):
 
             :param execution_id: The workflow execution identifier.
             :param workflow_name: Optional workflow name to look up the WorkflowDefinition.
+                When omitted, the workflow name (and version, when recorded) stored in
+                the checkpoint is used.
 
             :returns: A WorkflowResult with the execution outcome.
-            :raises: SemanticError if the workflow name is provided but not found.
+            :raises: SemanticError if the workflow is not found in the registry.
         """
         if self._workflow_executor is None:
             self._workflow_executor = WorkflowExecutor(
@@ -1731,11 +1775,23 @@ class Agent(abc.ABC):
                 checkpoint_manager=self._checkpoint_manager
             )
 
+        workflow_version = None
+        if workflow_name is None and self._checkpoint_manager is not None:
+            # Resume the workflow the checkpoint was saved for (MYT-298).
+            checkpoint = self._checkpoint_manager.load_checkpoint(execution_id)
+            if checkpoint is not None:
+                workflow_name = checkpoint.workflow_name
+                checkpoint_metadata = checkpoint.context_state.get("metadata") or {}
+                workflow_version = checkpoint_metadata.get("workflow_version")
+
         workflow = None
         if workflow_name is not None:
-            workflow = self._workflow_registry.lookup(workflow_name)
+            workflow = self._workflow_registry.lookup(workflow_name, workflow_version)
             if workflow is None:
-                errmsg = "Workflow '{}' not found in the registry.".format(workflow_name)
+                errmsg = "Workflow '{}'{} not found in the registry.".format(
+                    workflow_name,
+                    "" if workflow_version is None else " version '{}'".format(workflow_version)
+                )
                 raise SemanticError(errmsg)
 
         result = self._workflow_executor.resume(execution_id, workflow, agent=self)
@@ -2526,39 +2582,50 @@ class Agent(abc.ABC):
             if fallback_chain is None:
                 break
 
-            next_pair = fallback_chain.next_provider(
-                current_provider_name, current_model_name
+            # Walk the chain to the next registered provider.  A chain may list the
+            # primary provider or only the fallbacks: when the primary is not in the
+            # chain, the chain is tried from its first entry (MYT-546).  A chain entry
+            # that is not registered is recorded as failed and skipped, never replaced
+            # by a second call to the provider that already failed (MYT-299).
+            next_pair = self._next_fallback_pair(
+                fallback_chain, current_provider_name, current_model_name,
+                provider_name, model_name
             )
 
-            if next_pair is None:
-                break
+            fallback_provider = None
+            while next_pair is not None:
+                fallback_provider_name = next_pair[0]
+                fallback_model_name = next_pair[1]
 
-            fallback_provider_name = next_pair[0]
-            fallback_model_name = next_pair[1]
+                llm_logger.warning(
+                    "Falling back from provider '%s/%s' to '%s/%s'",
+                    current_provider_name, current_model_name,
+                    fallback_provider_name, fallback_model_name,
+                )
 
-            llm_logger.warning(
-                "Falling back from provider '%s/%s' to '%s/%s'",
-                current_provider_name, current_model_name,
-                fallback_provider_name, fallback_model_name,
-            )
+                fallback_provider = self._llm_provider_registry.lookup(
+                    fallback_provider_name, fallback_model_name
+                )
 
-            fallback_provider = self._llm_provider_registry.lookup(
-                fallback_provider_name, fallback_model_name
-            )
+                if fallback_provider is not None:
+                    break
 
-            if fallback_provider is None:
                 failure_entry = {
                     "provider_name": fallback_provider_name,
                     "model_name": fallback_model_name,
                     "error": "Provider not found in registry",
                 }
                 failed_providers.append(failure_entry)
-                current_provider_name = fallback_provider_name
-                current_model_name = fallback_model_name
-                continue
 
-            current_provider_name = fallback_provider_name
-            current_model_name = fallback_model_name
+                next_pair = fallback_chain.next_provider(
+                    fallback_provider_name, fallback_model_name
+                )
+
+            if fallback_provider is None:
+                break
+
+            current_provider_name = next_pair[0]
+            current_model_name = next_pair[1]
             current_provider = fallback_provider
 
         err_msg_lines = [
@@ -2582,6 +2649,37 @@ class Agent(abc.ABC):
             category="server_error",
             cause=Exception(err_msg),
         )
+
+    def _next_fallback_pair(self, fallback_chain: FallbackChain, current_provider_name: str,
+                            current_model_name: str, primary_provider_name: str,
+                            primary_model_name: str) -> Optional[tuple]:
+        """
+            Returns the chain entry to try after the current provider.
+
+            When the current provider is the primary and the chain does not list it,
+            the chain's first entry is returned, so a chain of fallbacks only works the
+            same as one that starts with the primary.
+
+            :param fallback_chain: The FallbackChain.
+            :param current_provider_name: The provider that just failed.
+            :param current_model_name: The model that just failed.
+            :param primary_provider_name: The provider the request started with.
+            :param primary_model_name: The model the request started with.
+
+            :returns: A (provider_name, model_name) tuple, or None at the end of the chain.
+        """
+        chain_pairs = [tuple(entry) for entry in fallback_chain.providers]
+        primary_pair = (primary_provider_name, primary_model_name)
+        current_pair = (current_provider_name, current_model_name)
+
+        rtnval = None
+        if current_pair == primary_pair and primary_pair not in chain_pairs:
+            if len(chain_pairs) > 0:
+                rtnval = chain_pairs[0]
+        else:
+            rtnval = fallback_chain.next_provider(current_provider_name, current_model_name)
+
+        return rtnval
 
     def _attempt_completion_with_retries(
         self, provider: LLMProvider, provider_name: str, model_name: str,

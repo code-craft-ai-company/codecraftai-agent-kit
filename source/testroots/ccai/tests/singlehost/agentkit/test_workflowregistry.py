@@ -485,7 +485,7 @@ def test_registry_lookup_returns_none_for_missing():
 def test_registry_lookup_latest_version():
     """
         Verify that lookup without a version returns the latest
-        version (lexicographic ordering).
+        version (semantic version ordering).
     """
     registry = WorkflowRegistry()
     wf1 = _make_workflow("pipeline", "1.0.0")

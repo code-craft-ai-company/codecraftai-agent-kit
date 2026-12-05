@@ -60,12 +60,12 @@ The Cross-Platform Runtime feature extends the `codecraftai-agent-kit` SDK with 
 #### Acceptance Criteria
 
 1. THE PlatformDetector SHALL provide a detect method that inspects the runtime environment and returns a PlatformType value.
-2. THE PlatformDetector SHALL detect AWS by checking for the presence of AWS-specific environment variables (AWS_LAMBDA_FUNCTION_NAME, AWS_EXECUTION_ENV, AWS_REGION).
-3. THE PlatformDetector SHALL detect Azure by checking for the presence of Azure-specific environment variables (AZURE_FUNCTIONS_ENVIRONMENT, WEBSITE_SITE_NAME, AZURE_REGION).
-4. THE PlatformDetector SHALL detect GCP by checking for the presence of GCP-specific environment variables (GOOGLE_CLOUD_PROJECT, FUNCTION_NAME, GCP_REGION).
+2. THE PlatformDetector SHALL detect AWS by checking for the presence of AWS-specific environment variables that the AWS runtime injects (AWS_LAMBDA_FUNCTION_NAME, AWS_EXECUTION_ENV); variables that workstations and CLIs also set, such as AWS_REGION, are not indicators.
+3. THE PlatformDetector SHALL detect Azure by checking for the presence of Azure-specific environment variables that the Azure runtime injects (FUNCTIONS_WORKER_RUNTIME, WEBSITE_INSTANCE_ID).
+4. THE PlatformDetector SHALL detect GCP by checking for the presence of GCP-specific environment variables that the GCP runtime injects (K_SERVICE, FUNCTION_TARGET); GOOGLE_CLOUD_PROJECT is not an indicator.
 5. WHEN no cloud platform environment variables are detected, THE PlatformDetector SHALL return PlatformType.LOCAL as the default platform.
 6. THE PlatformDetector SHALL support an optional PlatformConfiguration hint that overrides environment-based detection, allowing explicit platform selection.
-7. IF multiple cloud platform environments are detected simultaneously, THEN THE PlatformDetector SHALL raise a PlatformDetectionError listing the conflicting platform indicators.
+7. IF multiple cloud platform environments are detected simultaneously, THEN THE PlatformDetector SHALL return PlatformType.LOCAL and log a WARNING listing the conflicting platform indicators (a PlatformConfiguration hint selects the platform explicitly).
 8. THE PlatformDetector SHALL log the detection result at INFO level including the detected platform type and the environment indicators that were found.
 9. THE PlatformDetector SHALL provide a __repr__ method that includes the class name.
 10. THE PlatformDetector SHALL provide a __str__ method that returns a human-readable summary including the last detected platform type.

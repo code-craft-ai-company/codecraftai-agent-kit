@@ -14,6 +14,7 @@ from typing import List
 from typing import Optional
 
 from ccai.agentkit.errors import SemanticError
+from ccai.agentkit.lifecyclestate import LifecycleState
 
 
 class AgentRegistry:
@@ -52,11 +53,19 @@ class AgentRegistry:
             :param agent: The agent instance to register. Must have an identity
                           property with an identifier attribute.
 
-            :raises: SemanticError if an agent with the same identifier is already registered.
+            :raises: SemanticError if an agent with the same identifier is already registered
+                and is not STOPPED; a STOPPED agent with the same identifier is replaced.
         """
         with self._lock:
             identifier = agent.identity.identifier
             is_duplicate = identifier in self._agents
+
+            # A STOPPED agent stays registered until another agent with the same
+            # identifier is registered, which replaces it (MYT-297).
+            if is_duplicate is True:
+                existing_state = getattr(self._agents[identifier], "state", None)
+                if existing_state is LifecycleState.STOPPED:
+                    is_duplicate = False
 
             if is_duplicate is True:
                 err_msg_lines = [

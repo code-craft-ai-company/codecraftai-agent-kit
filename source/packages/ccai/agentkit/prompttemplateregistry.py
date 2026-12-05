@@ -6,13 +6,14 @@
     optional version, enumeration, count, and loading from JSON and
     YAML files. Templates are keyed by a composite key of (name, version).
     When looking up by name without a version, the registry returns the
-    latest version based on lexicographic sort of version strings.
+    latest version in semantic version order (see ccai.agentkit.versionordering).
 """
 
 import json
 
 from ccai.agentkit.errors import SemanticError
 from ccai.agentkit.prompttemplate import PromptTemplate
+from ccai.agentkit.versionordering import version_sort_key
 
 
 class PromptTemplateRegistry:
@@ -59,8 +60,9 @@ class PromptTemplateRegistry:
 
             When version is provided, returns the exact match or None.
             When version is not provided, returns the latest version
-            for the given name based on lexicographic sort of version
-            strings, or None if no templates match the name.
+            for the given name in semantic version order (see
+            ccai.agentkit.versionordering; "1.10.0" is later than
+            "1.9.0"), or None if no templates match the name.
 
             :param name: The template name.
             :param version: Optional version string.
@@ -77,7 +79,7 @@ class PromptTemplateRegistry:
         if len(matching) == 0:
             return None
 
-        matching.sort(key=lambda item: item[0][1])
+        matching.sort(key=lambda item: version_sort_key(item[0][1]))
         rtnval = matching[-1][1]
         return rtnval
 

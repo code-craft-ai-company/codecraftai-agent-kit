@@ -99,6 +99,13 @@ class ToolSchema:
                 expected_python_type = self.TYPE_MAP[param_type]
                 is_correct_type = isinstance(provided_value, expected_python_type)
 
+                if param_type in ("integer", "float") and isinstance(provided_value, bool):
+                    # bool is an int subclass, but True is not a number argument.
+                    is_correct_type = False
+                elif param_type == "float" and isinstance(provided_value, int):
+                    # A whole number such as 5 is a valid float argument.
+                    is_correct_type = True
+
                 if is_correct_type is False:
                     actual_type_name = type(provided_value).__name__
                     errmsg = "Parameter '{}': expected type '{}', got '{}'".format(

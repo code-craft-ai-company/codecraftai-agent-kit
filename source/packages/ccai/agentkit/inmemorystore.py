@@ -7,6 +7,9 @@
 """
 
 import logging
+
+from datetime import datetime
+from datetime import timezone
 from typing import Optional
 
 from ccai.agentkit.embeddingprovider import EmbeddingProvider
@@ -71,6 +74,8 @@ class InMemoryStore(MemoryStore):
             :returns: The stored MemoryEntry (potentially with generated embedding and expiration).
             :raises: SemanticError if a MemoryEntry with the same identifier already exists.
         """
+        self._maybe_cleanup_expired()
+
         if self._index.contains(identifier=entry.identifier):
             errmsg = "A MemoryEntry with identifier {!r} already exists in store {!r}.".format(
                 entry.identifier, self._store_name
@@ -89,15 +94,27 @@ class InMemoryStore(MemoryStore):
         rtnval = entry
         return rtnval
 
+    def _entries_for_cleanup(self) -> list:
+        """
+            Returns every stored entry, expired entries included.
+
+            :returns: A list of MemoryEntry objects.
+        """
+        rtnval = list(self._index._entries.values())
+        return rtnval
+
     def retrieve(self, identifier: str) -> Optional[MemoryEntry]:
         """
             Retrieves a MemoryEntry by identifier.
 
             :param identifier: The entry identifier.
 
-            :returns: The MemoryEntry, or None if not found.
+            :returns: The MemoryEntry, or None if not found or expired.
         """
         rtnval = self._index.get(identifier=identifier)
+        if rtnval is not None and rtnval.is_expired():
+            # Expired entries are not returned (MYT-310).
+            rtnval = None
         return rtnval
 
     def search(self, query: MemoryQuery) -> MemoryQueryResult:
@@ -109,7 +126,8 @@ class InMemoryStore(MemoryStore):
 
             :param query: The MemoryQuery with filter criteria.
 
-            :returns: A MemoryQueryResult with matching entries.
+            :returns: A MemoryQueryResult with matching entries; expired entries
+                are not returned.
             :raises: MemoryStoreError if semantic search is requested without an EmbeddingProvider.
         """
         query_embedding = None
@@ -125,7 +143,10 @@ class InMemoryStore(MemoryStore):
                 )
             query_embedding = self._embedding_provider.embed(text=query.semantic_text)
 
-        rtnval = self._index.search(query=query, query_embedding=query_embedding)
+        self._maybe_cleanup_expired()
+
+        rtnval = self._index.search(query=query, query_embedding=query_embedding,
+                                    reference_time=datetime.now(timezone.utc))
 
         logger.info(
             "InMemoryStore %r search returned %d entries.",

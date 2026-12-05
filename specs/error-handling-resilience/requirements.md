@@ -118,10 +118,10 @@ The Error Handling & Resilience feature extends the `codecraftai-agent-kit` SDK 
 2. THE CircuitBreaker SHALL maintain a current CircuitBreakerState, starting in the CLOSED state.
 3. THE CircuitBreaker SHALL provide an execute method that accepts a callable and optional arguments, evaluates the current state, and either executes the callable or rejects the request.
 4. WHILE the CircuitBreaker is in the CLOSED state, THE CircuitBreaker SHALL execute the callable and track the outcome (success or failure).
-5. WHEN the failure count in the CLOSED state reaches the failure threshold defined in the CircuitBreakerConfiguration, THE CircuitBreaker SHALL transition to the OPEN state.
+5. WHEN the count of consecutive failures in the CLOSED state reaches the failure threshold defined in the CircuitBreakerConfiguration, THE CircuitBreaker SHALL transition to the OPEN state; a successful request in the CLOSED state resets the failure count. WHEN monitored exception types are configured, only exceptions of those types count as failures.
 6. WHILE the CircuitBreaker is in the OPEN state, THE CircuitBreaker SHALL reject all requests by raising a CircuitBreakerOpenError without executing the callable.
 7. WHEN the open state timeout defined in the CircuitBreakerConfiguration elapses while in the OPEN state, THE CircuitBreaker SHALL transition to the HALF_OPEN state.
-8. WHILE the CircuitBreaker is in the HALF_OPEN state, THE CircuitBreaker SHALL allow a limited number of requests through (up to the half-open max attempts defined in the CircuitBreakerConfiguration) to test if the service has recovered.
+8. WHILE the CircuitBreaker is in the HALF_OPEN state, THE CircuitBreaker SHALL allow a limited number of requests through (up to the half-open max attempts defined in the CircuitBreakerConfiguration) to test if the service has recovered; WHEN those attempts are used up without reaching the success threshold, THE CircuitBreaker SHALL allow a new set of attempts once the open state timeout has elapsed again.
 9. WHEN the success count in the HALF_OPEN state reaches the success threshold defined in the CircuitBreakerConfiguration, THE CircuitBreaker SHALL transition to the CLOSED state and reset the failure count.
 10. WHEN a request fails in the HALF_OPEN state, THE CircuitBreaker SHALL transition back to the OPEN state and reset the open state timeout.
 11. THE CircuitBreaker SHALL record a CircuitBreakerEvent for each state transition, containing the circuit breaker name, previous state, new state, reason, and timestamp.

@@ -9,7 +9,14 @@
 
     Uses defensive access via getattr with defaults where the Agent
     class may not yet have all observability methods available.
+
+    Breakpoints are checked where the application calls
+    DebugSession.check_breakpoint; the Agent does not call it on its own.
 """
+
+from ccai.agentkit.llmproviderregistry import LLMProviderRegistry
+from ccai.agentkit.memorystoreregistry import MemoryStoreRegistry
+from ccai.agentkit.toolregistry import ToolRegistry
 
 
 class DebugInspector:
@@ -77,6 +84,11 @@ class DebugInspector:
             :returns: A list of tool name strings, or an empty
                 list if not available.
         """
+        agent_tools = getattr(self._agent, "tools", None)
+        if isinstance(agent_tools, ToolRegistry):
+            names = [tool.name for tool in agent_tools.list_all()]
+            return names
+
         tool_registry = getattr(self._agent, "tool_registry", None)
         if tool_registry is not None:
             names_method = getattr(tool_registry, "list_names", None)
@@ -94,6 +106,11 @@ class DebugInspector:
             :returns: A list of provider entries, or an empty list
                 if not available.
         """
+        agent_providers = getattr(self._agent, "llm_providers", None)
+        if isinstance(agent_providers, LLMProviderRegistry):
+            providers = agent_providers.list_all()
+            return providers
+
         llm_registry = getattr(self._agent, "llm_provider_registry", None)
         if llm_registry is not None:
             providers_method = getattr(llm_registry, "list_all", None)
@@ -111,6 +128,11 @@ class DebugInspector:
             :returns: A list of memory store name strings, or an
                 empty list if not available.
         """
+        agent_stores = getattr(self._agent, "memory_stores", None)
+        if isinstance(agent_stores, MemoryStoreRegistry):
+            names = [store.store_name for store in agent_stores.list_all()]
+            return names
+
         memory_registry = getattr(self._agent, "memory_store_registry", None)
         if memory_registry is not None:
             names_method = getattr(memory_registry, "list_names", None)

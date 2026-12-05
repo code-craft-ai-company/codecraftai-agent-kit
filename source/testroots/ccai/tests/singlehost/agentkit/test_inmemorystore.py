@@ -462,7 +462,9 @@ def test_inmemorystore_cleanup_expired_removes_expired_entries():
     """
     store = InMemoryStore(store_name="test-store")
 
-    now = datetime(2025, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    # Relative to the current time: retrieve() does not return entries that are
+    # expired now (MYT-310), so the "alive" entry must really be alive.
+    now = datetime.now(timezone.utc)
     past = now - timedelta(hours=1)
     future = now + timedelta(hours=1)
 
