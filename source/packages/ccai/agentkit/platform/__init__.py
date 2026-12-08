@@ -18,6 +18,9 @@ from ccai.agentkit.platform.errors import PlatformDetectionError
 from ccai.agentkit.platform.errors import PlatformError
 from ccai.agentkit.platform.errors import StorageError
 
+from ccai.agentkit.platform.aspectsfunctioninvoke import AspectsFunctionInvoke
+from ccai.agentkit.platform.aspectsfunctioninvoke import DEFAULT_FUNCTION_INVOKE_ASPECTS
+
 from ccai.agentkit.platform.platformtype import PlatformType
 from ccai.agentkit.platform.platformdetector import PlatformDetector
 from ccai.agentkit.platform.platformconfiguration import PlatformConfiguration

@@ -75,6 +75,55 @@ def _create_mock_subscriber_client():
 
 
 # ---------------------------------------------------------------------------
+# Helper: HTTPS trigger stand-ins (D78: functions are invoked through their HTTPS trigger)
+# ---------------------------------------------------------------------------
+
+class _StubTriggerResponse:
+    """A stand-in for the HTTP response of a function's HTTPS trigger."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self.headers = {"Content-Type": "application/json"}
+        self._body = body
+
+    def read(self, size=-1):
+        return self._body
+
+    def close(self):
+        return
+
+
+class _StubTriggerOpener:
+    """A stand-in for the urllib opener: answers with a response or raises an error."""
+
+    def __init__(self, status=200, body=b'{"result": "ok"}', error_message=None):
+        self._status = status
+        self._body = body
+        self._error_message = error_message
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if self._error_message is not None:
+            raise RuntimeError(self._error_message)
+        return _StubTriggerResponse(self._status, self._body)
+
+
+def _create_invocation_config():
+    """Creates a GCP configuration with a trigger URL."""
+    config = PlatformConfiguration(
+        platform_type=PlatformType.GCP,
+        function_trigger_urls={"my-function": "https://us-central1-proj.cloudfunctions.net/my-function"}
+    )
+    return config
+
+
+def _fake_id_token_fetcher(audience, service_account_info):
+    """Stands in for google-auth: returns a fixed ID token."""
+    return "test-id-token"
+
+
+# ---------------------------------------------------------------------------
 # GcpPlatformAdapter tests
 # ---------------------------------------------------------------------------
 
@@ -291,16 +340,13 @@ def test_gcp_compute_invoke_success():
     """
     mock_client = _create_mock_functions_client()
 
-    mock_response = Mock()
-    mock_response.configure(recursive=True)
-    mock_response.mock_context().set_attribute("status_code", 200)
-    mock_response.mock_context().set_attribute("text", '{"result": "ok"}')
-
-    mock_client.mock_context().mock_method("invoke", return_value=mock_response)
 
     svc = GcpComputeService(
         platform_type=PlatformType.GCP,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(200, b'{"result": "ok"}'),
+        id_token_fetcher=_fake_id_token_fetcher
     )
 
     result = svc.invoke("my-function", {"key": "value"})
@@ -318,16 +364,13 @@ def test_gcp_compute_invoke_error_status():
     """
     mock_client = _create_mock_functions_client()
 
-    mock_response = Mock()
-    mock_response.configure(recursive=True)
-    mock_response.mock_context().set_attribute("status_code", 500)
-    mock_response.mock_context().set_attribute("text", "Internal Server Error")
-
-    mock_client.mock_context().mock_method("invoke", return_value=mock_response)
 
     svc = GcpComputeService(
         platform_type=PlatformType.GCP,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(500, b"Internal Server Error"),
+        id_token_fetcher=_fake_id_token_fetcher
     )
 
     result = svc.invoke("my-function", {"key": "value"})
@@ -343,13 +386,13 @@ def test_gcp_compute_invoke_raises_compute_error_on_exception():
         Verify that invoke raises ComputeError when the client raises.
     """
     mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method(
-        "invoke", side_effect=_raise_runtime_error("connection failed")
-    )
 
     svc = GcpComputeService(
         platform_type=PlatformType.GCP,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(error_message="connection failed"),
+        id_token_fetcher=_fake_id_token_fetcher
     )
 
     raised = False
@@ -371,11 +414,12 @@ def test_gcp_compute_invoke_async_returns_request_id():
         Verify that invoke_async returns a request ID string.
     """
     mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method("invoke", return_value=None)
-
     svc = GcpComputeService(
         platform_type=PlatformType.GCP,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(200, b"{}"),
+        id_token_fetcher=_fake_id_token_fetcher
     )
 
     request_id = svc.invoke_async("my-function", {"key": "value"})
@@ -392,13 +436,13 @@ def test_gcp_compute_invoke_async_raises_compute_error_on_exception():
         Verify that invoke_async raises ComputeError on client exception.
     """
     mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method(
-        "invoke", side_effect=_raise_runtime_error("connection failed")
-    )
 
     svc = GcpComputeService(
         platform_type=PlatformType.GCP,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(error_message="connection failed"),
+        id_token_fetcher=_fake_id_token_fetcher
     )
 
     raised = False

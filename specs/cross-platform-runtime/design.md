@@ -1380,7 +1380,9 @@ The `AwsComputeService`, `AwsStorageService`, and `AwsMessagingService` are conc
 ### AzurePlatformAdapter (Requirement 13)
 
 Follows the same pattern as `AwsPlatformAdapter` but wraps Azure SDK clients:
-- `AzureComputeService` — Azure Functions invocation via Azure SDK
+- `AzureComputeService` — Azure Functions invoked through their HTTPS triggers (see
+  "Function Invocation Through the HTTPS Trigger" below); `list_functions` uses
+  `WebSiteManagementClient.web_apps.list_functions(resource_group_name, name)`
 - `AzureStorageService` — Azure Blob Storage operations via Azure SDK
 - `AzureMessagingService` — Azure Service Bus operations via Azure SDK
 - Region fallback: `AZURE_REGION` environment variable
@@ -1389,11 +1391,60 @@ Follows the same pattern as `AwsPlatformAdapter` but wraps Azure SDK clients:
 ### GcpPlatformAdapter (Requirement 14)
 
 Follows the same pattern as `AwsPlatformAdapter` but wraps GCP SDK clients:
-- `GcpComputeService` — GCP Cloud Functions invocation via GCP SDK
+- `GcpComputeService` — GCP Cloud Functions invoked through their HTTPS triggers with an ID
+  token (see below); `list_functions` uses the Cloud Functions `FunctionServiceClient`
 - `GcpStorageService` — GCP Cloud Storage operations via GCP SDK
 - `GcpMessagingService` — GCP Pub/Sub operations via GCP SDK
 - Region fallback: `GCP_REGION` environment variable
 - Credential fallback: GCP application default credentials
+
+### Function Invocation Through the HTTPS Trigger (Requirements 5, 13, 14; MYT-028/029, D78)
+
+Neither the Azure management client nor the GCP Cloud Functions client can invoke a function, so
+`AzureComputeService` and `GcpComputeService` invoke a function by POSTing the JSON payload to its
+HTTPS trigger with `HttpTriggerInvoker` (`platform/adapters/httptriggerinvoker.py`, standard library
+`urllib.request`, the same HTTP stack as `HttpTransport`).
+
+- **Trigger URL** — `PlatformConfiguration.resolve_function_trigger_url(function_name)`: the
+  function's `function_trigger_urls` entry, else `function_trigger_url_template` with
+  `{function_name}` replaced by the URL-quoted name. Missing configuration raises
+  `ConfigurationError` naming both fields. The URL must be `https`; `http` needs the option
+  `allow_cleartext_credentials: True` (local emulators). Keys are never taken from or put in a URL.
+- **Azure authentication** — the function key is sent in the `x-functions-key` header. It comes from
+  the credential named by the option `azure_function_key_credential`: an entry of
+  `credential_references` resolving to a credential with a `token` (`SecretTokenCredential`,
+  `ApiTokenCredential`) or to a string. A missing option, unresolved credential or empty key raises
+  `ConfigurationError` naming the option.
+- **Azure list_functions** — options `azure_resource_group` and `azure_function_app_name`
+  (missing: `ConfigurationError` naming the option); Azure's `"<app>/<function>"` names are mapped to
+  the function part. `is_available` reports False without calling Azure when they are not configured.
+- **GCP authentication** — `Authorization: Bearer <ID token>` with audience = the trigger URL
+  (query string omitted), obtained with google-auth: from the service-account credential when one is
+  configured (option `gcp_id_token_credential`, or the only service-account key among the resolved
+  credentials) via `google.oauth2.service_account.IDTokenCredentials`, otherwise from Application
+  Default Credentials via `google.oauth2.id_token.fetch_id_token`. google-auth is imported lazily, like
+  the other GCP SDK modules; several service-account keys without the option, or a named credential
+  that is missing or not a service-account key, raise `ConfigurationError`.
+- **Response mapping** — 2xx: `InvocationResult(status="success")` whose `response` is the parsed JSON
+  body (or the body text). Any other status: `InvocationResult(status="error")` whose `error_message`
+  is `"HTTP <status>: <excerpt>"` and whose `response` is the excerpt (at most 512 characters,
+  credentials redacted). A timeout: `InvocationResult(status="timeout")` (Requirement 5.6).
+  `ComputeError` is raised for transport failures only (the request could not be sent or no response
+  came back) and for a failed ID token request (Requirement 5.7). Redirects are not followed.
+- **Secrets** — the key / token is sent only as an unredirected header, never logged, and redacted
+  (`***`) from error messages and response excerpts.
+- **invoke_async** — sends the trigger request synchronously on the caller's thread, like `invoke`;
+  a transport failure raises `ComputeError` from `invoke_async` itself. The outcome is stored and
+  `get_invocation_status(request_id)` returns it; an id the service did not issue still gives status
+  `"success"` with no response.
+- **Timeouts and retries (D31)** — `AspectsFunctionInvoke` (`platform/aspectsfunctioninvoke.py`,
+  derived from `ccai.aspects.aspects.Aspects`), passed per call (`aspects=`) or to the service /
+  adapter constructor (`function_invoke_aspects=`). `connection_timeout` is the per-attempt socket
+  timeout when `invoke(timeout=None)`; `max_attempts` defaults to 1 (a POST is never re-sent);
+  with more attempts only failures accepted by `allowed_connection_exceptions` /
+  `connection_exception_filter` (default `is_connect_phase_failure`: refused, unresolvable or
+  connect/write timeout before a response was requested) are retried, `completion_interval` apart,
+  until `completion_timeout`. `max_response_bytes` (10 MiB) caps the response body.
 
 ### LocalPlatformAdapter (Requirement 15)
 
@@ -2280,9 +2331,21 @@ Logging levels:
     "region": str,                           # Optional. Cloud region identifier
     "credential_references": [str],          # Optional. List of CredentialReference names
     "service_endpoint_overrides": {str: str},# Optional. Service name to endpoint URL mapping
-    "options": {str: any}                    # Optional. Platform-specific options
+    "options": {str: any},                   # Optional. Platform-specific options
+    "function_trigger_urls": {str: str},     # Optional. Function name to HTTPS trigger URL
+    "function_trigger_url_template": str     # Optional. Trigger URL containing "{function_name}"
 }
 ```
+
+Options read by the compute services:
+
+| Option | Adapter | Meaning |
+|---|---|---|
+| `azure_function_key_credential` | Azure | Credential reference name whose `token` is the function key (`x-functions-key`); required to invoke |
+| `azure_resource_group` | Azure | Resource group of the function app; required by `list_functions` |
+| `azure_function_app_name` | Azure | Function app name; required by `list_functions` |
+| `gcp_id_token_credential` | GCP | Credential reference name of the service-account key that signs ID tokens; optional (ADC otherwise) |
+| `allow_cleartext_credentials` | Azure, GCP | `True` accepts `http` trigger URLs (local emulators); default `False` |
 
 ### StorageObject Fields
 

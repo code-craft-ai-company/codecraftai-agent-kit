@@ -237,22 +237,24 @@ Incremental implementation of the cross-platform runtime feature for the `codecr
     - Resolve Azure credentials via CredentialReference, fallback to default Azure credential chain
     - Resolve region from PlatformConfiguration, fallback to AZURE_REGION env var
     - Support service endpoint overrides from PlatformConfiguration
-    - AzureComputeService wraps Azure Functions invocation via Azure SDK
+    - AzureComputeService invokes Azure Functions through their HTTPS triggers (x-functions-key from the
+      azure_function_key_credential credential) and lists them with web_apps.list_functions (MYT-028, D78)
     - AzureStorageService wraps Azure Blob Storage operations via Azure SDK
     - AzureMessagingService wraps Azure Service Bus operations via Azure SDK
     - Raise ComputeError, StorageError, MessagingError on service failures
-    - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7_
+    - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10_
 
   - [x] 10.3 Create `source/packages/ccai/agentkit/platform/adapters/gcpplatformadapter.py` with GcpPlatformAdapter, GcpComputeService, GcpStorageService, GcpMessagingService
     - GcpPlatformAdapter inherits PlatformAdapter, sets platform_type to GCP
     - Resolve GCP credentials via CredentialReference, fallback to GCP application default credentials
     - Resolve region from PlatformConfiguration, fallback to GCP_REGION env var
     - Support service endpoint overrides from PlatformConfiguration
-    - GcpComputeService wraps GCP Cloud Functions invocation via GCP SDK
+    - GcpComputeService invokes GCP Cloud Functions through their HTTPS triggers with a google-auth ID token
+      (audience = trigger URL; service-account credential or ADC) (MYT-029, D78)
     - GcpStorageService wraps GCP Cloud Storage operations via GCP SDK
     - GcpMessagingService wraps GCP Pub/Sub operations via GCP SDK
     - Raise ComputeError, StorageError, MessagingError on service failures
-    - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 14.6, 14.7_
+    - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 14.6, 14.7, 14.8, 14.9_
 
   - [x] 10.4 Write unit tests for cloud platform adapters
     - Create `source/testroots/ccai/tests/singlehost/agentkit/platform/adapters/test_awsplatformadapter.py`

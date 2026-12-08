@@ -1,8 +1,8 @@
 """
     Defines the GcpPlatformAdapter and its GCP service implementations
     for running agents on Google Cloud Platform. Provides GcpComputeService
-    (GCP Cloud Functions), GcpStorageService (GCP Cloud Storage), and
-    GcpMessagingService (GCP Pub/Sub).
+    (GCP Cloud Functions, invoked through their HTTPS triggers), GcpStorageService
+    (GCP Cloud Storage), and GcpMessagingService (GCP Pub/Sub).
 
     .. module:: ccai.agentkit.platform.adapters.gcpplatformadapter
     :platform: Darwin, Linux, Unix, Windows
@@ -12,12 +12,18 @@
 import json
 import logging
 import os
-import time
 import uuid
 
 from datetime import datetime
+from typing import Callable
+from typing import Optional
 
+from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.platform.adapters.httptriggerinvoker import HttpTriggerInvoker
+from ccai.agentkit.platform.adapters.httptriggerinvoker import display_url
 from ccai.agentkit.platform.adapters.platformadapter import PlatformAdapter
+from ccai.agentkit.platform.aspectsfunctioninvoke import AspectsFunctionInvoke
+from ccai.agentkit.platform.aspectsfunctioninvoke import DEFAULT_FUNCTION_INVOKE_ASPECTS
 from ccai.agentkit.platform.errors import ComputeError
 from ccai.agentkit.platform.errors import MessagingError
 from ccai.agentkit.platform.errors import StorageError
@@ -34,26 +40,123 @@ from ccai.agentkit.platform.services.storageservice import StorageService
 logger = logging.getLogger("ccai.agentkit.platform.adapters")
 
 
+# The OAuth2 token endpoint of a service-account key that names none.
+GOOGLE_DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+
 # ---------------------------------------------------------------------------
 # GcpComputeService
 # ---------------------------------------------------------------------------
 
+def fetch_google_id_token(audience: str, service_account_info: Optional[dict] = None) -> str:
+    """
+        Obtains a Google-signed ID token for an audience with google-auth: from the
+        service-account key when one is given
+        (google.oauth2.service_account.IDTokenCredentials), otherwise from Application
+        Default Credentials (google.oauth2.id_token.fetch_id_token).
+
+        :param audience: The token audience, the function's trigger URL.
+        :param service_account_info: Optional service-account key information
+            (the fields of a service-account JSON key).
+
+        :returns: The ID token string.
+        :raises: ImportError when google-auth or its requests transport is not installed.
+    """
+    from google.auth.transport.requests import Request
+    from google.oauth2 import id_token
+    from google.oauth2 import service_account
+
+    request = Request()
+
+    if service_account_info is not None:
+        id_credentials = service_account.IDTokenCredentials.from_service_account_info(
+            service_account_info,
+            target_audience=audience
+        )
+        id_credentials.refresh(request)
+        rtnval = id_credentials.token
+    else:
+        rtnval = id_token.fetch_id_token(request, audience)
+
+    return rtnval
+
+
+def _service_account_info_from_credential(credential) -> Optional[dict]:
+    """
+        Returns service-account key information from a resolved credential: a
+        GcpServiceAccountKeyCredential (or any object with the same attributes) or a
+        dictionary with the fields of a service-account JSON key.
+
+        :param credential: The resolved credential.
+
+        :returns: A service-account info dictionary, or None when the credential is not a
+            service-account key.
+    """
+    rtnval = None
+
+    if isinstance(credential, dict):
+        if "client_email" in credential and "private_key" in credential:
+            info = dict(credential)
+            info.setdefault("type", "service_account")
+            info.setdefault("token_uri", GOOGLE_DEFAULT_TOKEN_URI)
+            rtnval = info
+
+    else:
+        client_email = getattr(credential, "client_email", None)
+        private_key = getattr(credential, "private_key", None)
+        if isinstance(client_email, str) and isinstance(private_key, str):
+            token_uri = getattr(credential, "token_uri", None)
+            rtnval = {
+                "type": "service_account",
+                "project_id": getattr(credential, "project_id", None),
+                "private_key_id": getattr(credential, "private_key_id", None),
+                "private_key": private_key,
+                "client_email": client_email,
+                "token_uri": token_uri if token_uri else GOOGLE_DEFAULT_TOKEN_URI
+            }
+
+    return rtnval
+
+
 class GcpComputeService(ComputeService):
     """
-        Compute service implementation that wraps GCP Cloud Functions
-        invocation via the GCP SDK. Supports credential resolution from
-        PlatformConfiguration and service endpoint overrides.
+        Compute service implementation for GCP Cloud Functions.
+
+        Functions are invoked through their HTTPS trigger (D78): the payload is
+        posted as JSON to the trigger URL that PlatformConfiguration resolves for
+        the function (``function_trigger_urls`` or ``function_trigger_url_template``),
+        with ``Authorization: Bearer <ID token>``.  The ID token's audience is the
+        trigger URL (without query string).  It is obtained with google-auth from
+        the service-account credential when one is configured (the credential named
+        by the option ``gcp_id_token_credential``, or the only service-account key
+        among the resolved credentials), otherwise from Application Default
+        Credentials.  The token is never logged and is redacted from error messages.
+
+        list_functions uses the Cloud Functions FunctionServiceClient.
+
+        Timeouts and retries come from an AspectsFunctionInvoke; the default never
+        re-sends a request.
 
         :param platform_type: The PlatformType (expected to be GCP).
         :param configuration: An optional PlatformConfiguration.
         :param region: The GCP region string.
         :param functions_client: An optional pre-configured GCP Cloud Functions client.
+        :param aspects: Optional AspectsFunctionInvoke used when a call passes none.
+        :param http_opener: An optional object with an ``open(request, timeout=...)``
+            method used to send trigger requests (a urllib.request.OpenerDirector).
+        :param id_token_fetcher: An optional callable ``(audience, service_account_info)``
+            returning an ID token string; defaults to :func:`fetch_google_id_token`.
     """
+
+    OPTION_ID_TOKEN_CREDENTIAL = "gcp_id_token_credential"
 
     def __init__(self, platform_type: PlatformType,
                  configuration: PlatformConfiguration = None,
                  region: str = None,
-                 functions_client=None) -> None:
+                 functions_client=None,
+                 aspects: Optional[AspectsFunctionInvoke] = None,
+                 http_opener=None,
+                 id_token_fetcher: Optional[Callable[[str, Optional[dict]], str]] = None) -> None:
         super().__init__(
             service_name="gcp-cloud-functions",
             platform_type=platform_type,
@@ -62,6 +165,13 @@ class GcpComputeService(ComputeService):
         self._region = region
         self._functions_client = functions_client
         self._project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+        self._aspects = aspects if aspects is not None else DEFAULT_FUNCTION_INVOKE_ASPECTS
+        self._id_token_fetcher = id_token_fetcher if id_token_fetcher is not None else fetch_google_id_token
+        self._invoker = HttpTriggerInvoker(
+            platform_type=PlatformType.GCP,
+            service_label="GCP Cloud Functions",
+            opener=http_opener
+        )
         return
 
     def _get_client(self):
@@ -113,137 +223,252 @@ class GcpComputeService(ComputeService):
 
         return rtnval
 
-    def invoke(self, function_name: str, payload: dict,
-               timeout: float = None) -> InvocationResult:
+    def _resolve_trigger_url(self, function_name: str) -> str:
         """
-            Invokes a GCP Cloud Function synchronously via HTTP trigger.
+            Returns the HTTPS trigger URL configured for a function.
 
-            :param function_name: Name of the Cloud Function to invoke.
-            :param payload: Dictionary payload serialized as JSON.
-            :param timeout: Optional timeout in seconds.
+            :param function_name: The name of the function.
 
-            :returns: An InvocationResult with the execution outcome.
-            :raises: ComputeError
+            :returns: The trigger URL.
+            :raises: ConfigurationError
         """
-        request_id = str(uuid.uuid4())
-        start_time = time.monotonic()
-
-        try:
-            client = self._get_client()
-
-            response = client.invoke(
-                function_name=function_name,
-                payload=payload,
-                timeout=timeout
-            )
-
-            duration = time.monotonic() - start_time
-
-            if hasattr(response, "status_code"):
-                status_code = response.status_code
-            else:
-                status_code = getattr(response, "status", 200)
-
-            if hasattr(response, "text"):
-                response_body = response.text
-            elif hasattr(response, "content"):
-                response_body = response.content
-            else:
-                response_body = str(response)
-
-            if status_code >= 400:
-                rtnval = InvocationResult(
-                    status="error",
-                    response=response_body,
-                    error_message="HTTP {}".format(status_code),
-                    duration=duration,
-                    request_id=request_id
-                )
-            else:
-                rtnval = InvocationResult(
-                    status="success",
-                    response=response_body,
-                    duration=duration,
-                    request_id=request_id
-                )
-
-        except ComputeError:
-            raise
-
-        except Exception as exc:
+        if self._configuration is None:
             err_msg_lines = [
-                "GCP Cloud Functions invocation failed.",
-                "  Function: {!r}".format(function_name),
-                "  Region: {!r}".format(self._region),
-                "  Error: {}".format(str(exc))
+                "GcpComputeService has no PlatformConfiguration; function invocation needs one.",
+                "  Required configuration: function_trigger_urls, function_trigger_url_template"
             ]
             err_msg = os.linesep.join(err_msg_lines)
-            logger.warning("%s", err_msg)
-            raise ComputeError(
-                err_msg,
-                function_name=function_name,
-                cause=exc,
-                platform_type=PlatformType.GCP
-            )
+            raise ConfigurationError(err_msg)
+
+        rtnval = self._configuration.resolve_function_trigger_url(function_name)
+        return rtnval
+
+    def _resolve_service_account_info(self) -> Optional[dict]:
+        """
+            Returns the service-account key information used to sign ID tokens: the
+            credential named by the option ``gcp_id_token_credential`` when set, otherwise
+            the only service-account key among the resolved credentials, otherwise None
+            (Application Default Credentials).
+
+            :returns: A service-account info dictionary or None.
+            :raises: ConfigurationError when the named credential is missing or is not a
+                service-account key, or several service-account keys are resolved and none
+                is named.
+        """
+        rtnval = None
+
+        if self._configuration is None:
+            return rtnval
+
+        options = self._configuration.options
+        resolved = self._configuration.resolved_credentials
+        credential_name = options.get(self.OPTION_ID_TOKEN_CREDENTIAL, None)
+
+        if credential_name is not None:
+            if not isinstance(credential_name, str) or credential_name not in resolved:
+                err_msg_lines = [
+                    "The GCP ID token credential is not resolved.",
+                    "  options[{!r}]: {!r}".format(self.OPTION_ID_TOKEN_CREDENTIAL, credential_name),
+                    "  List the credential in 'credential_references' and call resolve_credentials()."
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ConfigurationError(err_msg)
+
+            credential = resolved[credential_name]
+            rtnval = _service_account_info_from_credential(credential)
+            if rtnval is None:
+                err_msg_lines = [
+                    "The GCP ID token credential is not a service-account key.",
+                    "  options[{!r}]: {!r}".format(self.OPTION_ID_TOKEN_CREDENTIAL, credential_name),
+                    "  Credential type: {}".format(type(credential).__name__),
+                    "  Expected a GcpServiceAccountKeyCredential or a service-account key mapping."
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ConfigurationError(err_msg)
+
+            return rtnval
+
+        candidates = []
+        for candidate_name, credential in resolved.items():
+            info = _service_account_info_from_credential(credential)
+            if info is not None:
+                candidates.append((candidate_name, info))
+
+        if len(candidates) == 1:
+            rtnval = candidates[0][1]
+        elif len(candidates) > 1:
+            err_msg_lines = [
+                "Several GCP service-account credentials are resolved; name the one that signs ID tokens.",
+                "  Candidates: {}".format(sorted([name for name, _ in candidates])),
+                "  Set the platform configuration option options[{!r}].".format(self.OPTION_ID_TOKEN_CREDENTIAL)
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
 
         return rtnval
 
-    def invoke_async(self, function_name: str, payload: dict) -> str:
+    def _fetch_id_token(self, function_name: str, audience: str,
+                        service_account_info: Optional[dict]) -> str:
         """
-            Invokes a GCP Cloud Function asynchronously.
+            Obtains the ID token for an invocation.
 
-            :param function_name: Name of the Cloud Function to invoke.
-            :param payload: Dictionary payload serialized as JSON.
+            :param function_name: The name of the function, for error messages.
+            :param audience: The token audience.
+            :param service_account_info: Service-account key information or None (ADC).
 
-            :returns: A request identifier string.
+            :returns: The ID token.
             :raises: ComputeError
         """
-        request_id = str(uuid.uuid4())
+        source = "service-account credential" if service_account_info is not None else "Application Default Credentials"
 
         try:
-            client = self._get_client()
-            client.invoke(
-                function_name=function_name,
-                payload=payload,
-                async_mode=True
-            )
+            token = self._id_token_fetcher(audience, service_account_info)
 
-        except ComputeError:
-            raise
-
-        except Exception as exc:
+        except ImportError as exc:
             err_msg_lines = [
-                "GCP Cloud Functions async invocation failed.",
+                "GCP Cloud Functions invocation needs google-auth and its 'requests' transport to obtain an ID token.",
                 "  Function: {!r}".format(function_name),
-                "  Region: {!r}".format(self._region),
+                "  Install the GCP SDK (google-cloud-functions brings google-auth and requests).",
                 "  Error: {}".format(str(exc))
             ]
             err_msg = os.linesep.join(err_msg_lines)
             logger.warning("%s", err_msg)
-            raise ComputeError(
-                err_msg,
-                function_name=function_name,
-                cause=exc,
-                platform_type=PlatformType.GCP
-            )
+            raise ComputeError(err_msg, function_name=function_name, cause=exc,
+                               platform_type=PlatformType.GCP)
 
-        rtnval = request_id
+        except Exception as exc:
+            err_msg_lines = [
+                "Failed to obtain a GCP ID token for the function invocation.",
+                "  Function: {!r}".format(function_name),
+                "  Audience: {}".format(audience),
+                "  Token source: {}".format(source),
+                "  Error: {}: {}".format(type(exc).__name__, str(exc))
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            logger.warning("%s", err_msg)
+            raise ComputeError(err_msg, function_name=function_name, cause=exc,
+                               platform_type=PlatformType.GCP)
+
+        if not isinstance(token, str) or len(token) == 0:
+            err_msg_lines = [
+                "No GCP ID token was obtained for the function invocation.",
+                "  Function: {!r}".format(function_name),
+                "  Audience: {}".format(audience),
+                "  Token source: {}".format(source)
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            logger.warning("%s", err_msg)
+            raise ComputeError(err_msg, function_name=function_name, platform_type=PlatformType.GCP)
+
+        rtnval = token
+        return rtnval
+
+    def _invoke_with_token(self, function_name: str, trigger_url: str, payload: dict,
+                           service_account_info: Optional[dict], timeout: Optional[float],
+                           request_id: Optional[str], aspects: AspectsFunctionInvoke) -> InvocationResult:
+        """
+            Obtains the ID token and posts the invocation.
+
+            :param function_name: The name of the function.
+            :param trigger_url: The trigger URL.
+            :param payload: The payload.
+            :param service_account_info: Service-account key information or None (ADC).
+            :param timeout: Optional timeout in seconds of an attempt.
+            :param request_id: Optional request identifier.
+            :param aspects: The aspects controlling timeouts and retries.
+
+            :returns: An InvocationResult.
+            :raises: ComputeError
+        """
+        audience = display_url(trigger_url)
+        token = self._fetch_id_token(function_name, audience, service_account_info)
+
+        rtnval = self._invoker.post(
+            function_name,
+            trigger_url,
+            payload,
+            {"Authorization": "Bearer {}".format(token)},
+            timeout=timeout,
+            request_id=request_id,
+            aspects=aspects
+        )
+        return rtnval
+
+    def invoke(self, function_name: str, payload: dict,
+               timeout: float = None, *,
+               aspects: Optional[AspectsFunctionInvoke] = None) -> InvocationResult:
+        """
+            Invokes a GCP Cloud Function synchronously through its HTTPS trigger.
+
+            :param function_name: Name of the Cloud Function to invoke.
+            :param payload: Dictionary payload serialized as JSON.
+            :param timeout: Optional timeout in seconds of an attempt; the aspects'
+                connection_timeout when None.
+            :param aspects: Optional AspectsFunctionInvoke; the service's aspects when None.
+
+            :returns: An InvocationResult: "success" for a 2xx response; "error" for any other
+                response, with the HTTP status code and a bounded, redacted body excerpt in
+                error_message; "timeout" when the function did not answer in time.
+            :raises: ComputeError when the request could not be sent or no response came back (or the ID token request failed).
+            :raises: ConfigurationError when the trigger URL or the ID token credential is
+                not configured correctly.
+        """
+        trigger_url = self._resolve_trigger_url(function_name)
+        service_account_info = self._resolve_service_account_info()
+        effective_aspects = aspects if aspects is not None else self._aspects
+
+        rtnval = self._invoke_with_token(
+            function_name, trigger_url, payload, service_account_info,
+            timeout, None, effective_aspects
+        )
+        return rtnval
+
+    def invoke_async(self, function_name: str, payload: dict, *,
+                     aspects: Optional[AspectsFunctionInvoke] = None) -> str:
+        """
+            Invokes a GCP Cloud Function through its HTTPS trigger, on the caller's thread like
+            invoke, keeps the outcome for get_invocation_status and returns its request
+            identifier.  A non-2xx response or a timeout is reported through
+            get_invocation_status ("error" / "timeout").
+
+            :param function_name: Name of the function to invoke.
+            :param payload: Dictionary payload serialized as JSON.
+            :param aspects: Optional AspectsFunctionInvoke; the service's aspects when None.
+
+            :returns: A request identifier string.
+            :raises: ComputeError when the request could not be sent or no response came back.
+            :raises: ConfigurationError when the invocation is not configured.
+        """
+        trigger_url = self._resolve_trigger_url(function_name)
+        service_account_info = self._resolve_service_account_info()
+        effective_aspects = aspects if aspects is not None else self._aspects
+
+        result = self._invoke_with_token(
+            function_name, trigger_url, payload, service_account_info,
+            None, None, effective_aspects
+        )
+        self._invoker.record_result(result)
+
+        rtnval = result.request_id
         return rtnval
 
     def get_invocation_status(self, request_id: str) -> InvocationResult:
         """
-            Returns a status for async invocations.
+            Returns the InvocationResult of an invocation made by invoke_async.  A request
+            identifier this service did not issue gives an InvocationResult with status
+            "success" and no response, as before (the outcome is not tracked).
 
             :param request_id: The request identifier from invoke_async.
 
             :returns: An InvocationResult representing the current status.
-            :raises: ComputeError
         """
-        rtnval = InvocationResult(
-            status="success",
-            response=None,
-            request_id=request_id
-        )
+        rtnval = self._invoker.get_recorded_result(request_id)
+        if rtnval is None:
+            rtnval = InvocationResult(
+                status="success",
+                response=None,
+                request_id=request_id
+            )
         return rtnval
 
     def list_functions(self) -> list:
@@ -1192,23 +1417,39 @@ class GcpPlatformAdapter(PlatformAdapter):
         PlatformConfiguration, falling back to GCP application default
         credentials when no explicit credentials are configured.
 
+        Functions are invoked through their HTTPS triggers with an ID token; see
+        GcpComputeService for the configuration it reads (function_trigger_urls /
+        function_trigger_url_template and the option gcp_id_token_credential).
+
         :param configuration: The PlatformConfiguration for the GCP platform.
         :param functions_client: An optional pre-configured GCP Cloud Functions client.
         :param storage_client: An optional pre-configured GCP Storage client.
         :param publisher_client: An optional pre-configured GCP Pub/Sub publisher client.
         :param subscriber_client: An optional pre-configured GCP Pub/Sub subscriber client.
+        :param function_invoke_aspects: Optional AspectsFunctionInvoke used by the
+            compute service when a call passes none.
+        :param http_opener: An optional object with an ``open(request, timeout=...)``
+            method used by the compute service to send trigger requests.
+        :param id_token_fetcher: An optional callable ``(audience, service_account_info)``
+            returning an ID token, used by the compute service.
     """
 
     def __init__(self, configuration: PlatformConfiguration,
                  functions_client=None, storage_client=None,
-                 publisher_client=None, subscriber_client=None) -> None:
+                 publisher_client=None, subscriber_client=None,
+                 function_invoke_aspects: Optional[AspectsFunctionInvoke] = None,
+                 http_opener=None,
+                 id_token_fetcher: Optional[Callable[[str, Optional[dict]], str]] = None) -> None:
         super().__init__(configuration=configuration)
         self._region = self._resolve_region()
         self._compute_service = GcpComputeService(
             platform_type=PlatformType.GCP,
             configuration=configuration,
             region=self._region,
-            functions_client=functions_client
+            functions_client=functions_client,
+            aspects=function_invoke_aspects,
+            http_opener=http_opener,
+            id_token_fetcher=id_token_fetcher
         )
         self._storage_service = GcpStorageService(
             platform_type=PlatformType.GCP,
