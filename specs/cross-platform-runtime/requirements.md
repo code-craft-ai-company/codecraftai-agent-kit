@@ -94,6 +94,7 @@ The Cross-Platform Runtime feature extends the `codecraftai-agent-kit` SDK with 
 16. FOR ALL valid PlatformConfiguration instances, calling to_yaml and then from_yaml SHALL produce an equivalent PlatformConfiguration object (round-trip property).
 17. THE PlatformConfiguration SHALL provide a __repr__ method that includes the class name, platform type, and region.
 18. THE PlatformConfiguration SHALL provide a __str__ method that returns a human-readable summary including the platform type, region, and the count of service endpoint overrides.
+19. THE PlatformConfiguration SHALL contain an optional function_trigger_urls dictionary mapping function names to HTTPS trigger URLs and an optional function_trigger_url_template string containing the "{function_name}" placeholder, serialized by as_dict / to_json / to_yaml when set, and SHALL provide resolve_function_trigger_url(function_name) that returns the function's entry or else the expanded template, requires an https URL (http only with the option allow_cleartext_credentials set to True), and raises a ConfigurationError naming the fields when no trigger URL is configured.
 
 ### Requirement 4: Platform Service Abstraction
 
@@ -250,6 +251,9 @@ The Cross-Platform Runtime feature extends the `codecraftai-agent-kit` SDK with 
 5. THE AzurePlatformAdapter SHALL resolve Azure credentials through CredentialReference entries in the PlatformConfiguration, falling back to the default Azure credential chain when no explicit credentials are configured.
 6. THE AzurePlatformAdapter SHALL use the region from PlatformConfiguration, falling back to the AZURE_REGION environment variable when no explicit region is configured.
 7. WHEN a service endpoint override is configured in PlatformConfiguration for an Azure service, THE AzurePlatformAdapter SHALL use the override endpoint URL instead of the default Azure endpoint.
+8. THE AzureComputeService SHALL invoke a function by POSTing the JSON payload to the function's HTTPS trigger URL resolved from PlatformConfiguration (function_trigger_urls, else function_trigger_url_template), sending the function key from the credential named by the option azure_function_key_credential in the x-functions-key header; the key SHALL NOT be logged, put in a URL or included in an error message.
+9. THE AzureComputeService list_functions method SHALL use WebSiteManagementClient.web_apps.list_functions with the resource group and function app name from the options azure_resource_group and azure_function_app_name.
+10. IF a trigger URL, the function key credential, or a list_functions option is not configured, THEN THE AzureComputeService SHALL raise a ConfigurationError naming the missing field.
 
 ### Requirement 14: GCP Platform Adapter
 
@@ -264,6 +268,8 @@ The Cross-Platform Runtime feature extends the `codecraftai-agent-kit` SDK with 
 5. THE GcpPlatformAdapter SHALL resolve GCP credentials through CredentialReference entries in the PlatformConfiguration, falling back to the default GCP application default credentials when no explicit credentials are configured.
 6. THE GcpPlatformAdapter SHALL use the region from PlatformConfiguration, falling back to the GCP_REGION environment variable when no explicit region is configured.
 7. WHEN a service endpoint override is configured in PlatformConfiguration for a GCP service, THE GcpPlatformAdapter SHALL use the override endpoint URL instead of the default GCP endpoint.
+8. THE GcpComputeService SHALL invoke a function by POSTing the JSON payload to the function's HTTPS trigger URL resolved from PlatformConfiguration, with an ID token whose audience is the trigger URL in the Authorization header (Bearer); the token SHALL be obtained through google-auth from the configured service-account credential (option gcp_id_token_credential, or the only service-account key resolved) or else from Application Default Credentials, and SHALL NOT be logged or included in an error message.
+9. IF no trigger URL is configured for a function, THEN THE GcpComputeService SHALL raise a ConfigurationError naming the trigger URL fields.
 
 ### Requirement 15: Local Platform Adapter
 

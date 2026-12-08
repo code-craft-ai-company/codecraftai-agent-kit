@@ -14,6 +14,30 @@ Highlights
 - Multi-provider LLM integration with prompt templates, structured-output parsing, and streaming support.
 - Memory and context management, workflow orchestration (DAG-based), observability, and security primitives.
 
+Cloud Function Invocation
+=========================
+
+The Azure and GCP compute services invoke a function by POSTing its JSON payload to the function's
+HTTPS trigger. The trigger URL comes from ``PlatformConfiguration`` (``function_trigger_urls`` or
+``function_trigger_url_template``). Azure sends the function key from the credential named by the
+option ``azure_function_key_credential`` in the ``x-functions-key`` header; GCP sends an ID token
+(audience = trigger URL) from the service-account credential (option ``gcp_id_token_credential``) or
+Application Default Credentials through google-auth, which comes with the GCP SDK. Azure
+``list_functions`` needs the options ``azure_resource_group`` and ``azure_function_app_name``.
+Timeouts and retries come from ``AspectsFunctionInvoke``; by default a request is never re-sent.
+
+.. code-block:: yaml
+
+   platform_type: azure
+   credential_references: ["orders-function-key"]   # a secret-token credential holding the key
+   function_trigger_url_template: "https://orders-app.azurewebsites.net/api/{function_name}"
+   options:
+     azure_function_key_credential: orders-function-key
+     azure_resource_group: rg-orders
+     azure_function_app_name: orders-app
+
+See ``specs/cross-platform-runtime/design.md`` ("Function Invocation Through the HTTPS Trigger").
+
 Repository Structure
 ====================
 

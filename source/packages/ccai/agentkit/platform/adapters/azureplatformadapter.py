@@ -1,8 +1,8 @@
 """
     Defines the AzurePlatformAdapter and its Azure service implementations
     for running agents on Microsoft Azure. Provides AzureComputeService
-    (Azure Functions), AzureStorageService (Azure Blob Storage), and
-    AzureMessagingService (Azure Service Bus).
+    (Azure Functions, invoked through their HTTPS triggers), AzureStorageService
+    (Azure Blob Storage), and AzureMessagingService (Azure Service Bus).
 
     .. module:: ccai.agentkit.platform.adapters.azureplatformadapter
     :platform: Darwin, Linux, Unix, Windows
@@ -13,12 +13,16 @@ import json
 import logging
 import os
 import threading
-import time
 import uuid
 
 from datetime import datetime
+from typing import Optional
 
+from ccai.agentkit.errors import ConfigurationError
+from ccai.agentkit.platform.adapters.httptriggerinvoker import HttpTriggerInvoker
 from ccai.agentkit.platform.adapters.platformadapter import PlatformAdapter
+from ccai.agentkit.platform.aspectsfunctioninvoke import AspectsFunctionInvoke
+from ccai.agentkit.platform.aspectsfunctioninvoke import DEFAULT_FUNCTION_INVOKE_ASPECTS
 from ccai.agentkit.platform.errors import ComputeError
 from ccai.agentkit.platform.errors import MessagingError
 from ccai.agentkit.platform.errors import StorageError
@@ -41,20 +45,47 @@ logger = logging.getLogger("ccai.agentkit.platform.adapters")
 
 class AzureComputeService(ComputeService):
     """
-        Compute service implementation that wraps Azure Functions invocation
-        via the Azure SDK. Supports credential resolution from
-        PlatformConfiguration and service endpoint overrides.
+        Compute service implementation for Azure Functions.
+
+        Functions are invoked through their HTTPS trigger (D78): the payload is
+        posted as JSON to the trigger URL that PlatformConfiguration resolves for
+        the function (``function_trigger_urls`` or ``function_trigger_url_template``),
+        with the function key in the ``x-functions-key`` header.  The function key
+        is the credential named by the option ``azure_function_key_credential``:
+        an entry of ``credential_references`` that resolves to an object with a
+        ``token`` attribute (SecretTokenCredential, ApiTokenCredential) or to a
+        string.  The key is never logged, never put in a URL and is redacted from
+        error messages.
+
+        list_functions uses the WebSiteManagementClient
+        (``web_apps.list_functions(resource_group_name, name)``) with the options
+        ``azure_resource_group`` and ``azure_function_app_name``.
+
+        Timeouts and retries come from an AspectsFunctionInvoke; the default never
+        re-sends a request.
 
         :param platform_type: The PlatformType (expected to be AZURE).
         :param configuration: An optional PlatformConfiguration.
         :param region: The Azure region string.
-        :param functions_client: An optional pre-configured Azure Functions client.
+        :param functions_client: An optional pre-configured WebSiteManagementClient
+            (azure.mgmt.web), used by list_functions.
+        :param aspects: Optional AspectsFunctionInvoke used when a call passes none.
+        :param http_opener: An optional object with an ``open(request, timeout=...)``
+            method used to send trigger requests (a urllib.request.OpenerDirector).
     """
+
+    OPTION_RESOURCE_GROUP = "azure_resource_group"
+    OPTION_FUNCTION_APP_NAME = "azure_function_app_name"
+    OPTION_FUNCTION_KEY_CREDENTIAL = "azure_function_key_credential"
+
+    FUNCTION_KEY_HEADER = "x-functions-key"
 
     def __init__(self, platform_type: PlatformType,
                  configuration: PlatformConfiguration = None,
                  region: str = None,
-                 functions_client=None) -> None:
+                 functions_client=None,
+                 aspects: Optional[AspectsFunctionInvoke] = None,
+                 http_opener=None) -> None:
         super().__init__(
             service_name="azure-functions",
             platform_type=platform_type,
@@ -62,14 +93,20 @@ class AzureComputeService(ComputeService):
         )
         self._region = region
         self._functions_client = functions_client
+        self._aspects = aspects if aspects is not None else DEFAULT_FUNCTION_INVOKE_ASPECTS
+        self._invoker = HttpTriggerInvoker(
+            platform_type=PlatformType.AZURE,
+            service_label="Azure Functions",
+            opener=http_opener
+        )
         return
 
     def _get_client(self):
         """
-            Returns the Azure Functions client, creating one if not already
+            Returns the Azure WebSiteManagementClient, creating one if not already
             provided.
 
-            :returns: An Azure Functions client.
+            :returns: An azure.mgmt.web WebSiteManagementClient.
             :raises: ComputeError
         """
         if self._functions_client is not None:
@@ -122,151 +159,234 @@ class AzureComputeService(ComputeService):
 
         return rtnval
 
-    def invoke(self, function_name: str, payload: dict,
-               timeout: float = None) -> InvocationResult:
+    def _require_configuration(self, purpose: str, field_names: list) -> PlatformConfiguration:
         """
-            Invokes an Azure Function synchronously via HTTP trigger.
+            Returns the PlatformConfiguration, raising a ConfigurationError naming the
+            fields needed for ``purpose`` when there is none.
 
-            :param function_name: Name of the Azure Function to invoke.
-            :param payload: Dictionary payload serialized as JSON.
-            :param timeout: Optional timeout in seconds.
+            :param purpose: What the configuration is needed for.
+            :param field_names: The configuration fields needed.
 
-            :returns: An InvocationResult with the execution outcome.
-            :raises: ComputeError
+            :returns: The PlatformConfiguration.
+            :raises: ConfigurationError
         """
-        request_id = str(uuid.uuid4())
-        start_time = time.monotonic()
-
-        try:
-            client = self._get_client()
-
-            response = client.invoke(
-                function_name=function_name,
-                payload=payload,
-                timeout=timeout
-            )
-
-            duration = time.monotonic() - start_time
-
-            if hasattr(response, "status_code"):
-                status_code = response.status_code
-            else:
-                status_code = getattr(response, "status", 200)
-
-            if hasattr(response, "text"):
-                response_body = response.text
-            elif hasattr(response, "content"):
-                response_body = response.content
-            else:
-                response_body = str(response)
-
-            if status_code >= 400:
-                rtnval = InvocationResult(
-                    status="error",
-                    response=response_body,
-                    error_message="HTTP {}".format(status_code),
-                    duration=duration,
-                    request_id=request_id
-                )
-            else:
-                rtnval = InvocationResult(
-                    status="success",
-                    response=response_body,
-                    duration=duration,
-                    request_id=request_id
-                )
-
-        except ComputeError:
-            raise
-
-        except Exception as exc:
+        if self._configuration is None:
             err_msg_lines = [
-                "Azure Functions invocation failed.",
-                "  Function: {!r}".format(function_name),
-                "  Region: {!r}".format(self._region),
-                "  Error: {}".format(str(exc))
+                "AzureComputeService has no PlatformConfiguration; {} needs one.".format(purpose),
+                "  Required configuration: {}".format(", ".join(field_names))
             ]
             err_msg = os.linesep.join(err_msg_lines)
-            logger.warning("%s", err_msg)
-            raise ComputeError(
-                err_msg,
-                function_name=function_name,
-                cause=exc,
-                platform_type=PlatformType.AZURE
-            )
+            raise ConfigurationError(err_msg)
 
+        rtnval = self._configuration
         return rtnval
 
-    def invoke_async(self, function_name: str, payload: dict) -> str:
+    def _require_option(self, option_name: str, purpose: str) -> str:
         """
-            Invokes an Azure Function asynchronously.
+            Returns a non-empty string option from the PlatformConfiguration.
+
+            :param option_name: The option name.
+            :param purpose: What the option is needed for.
+
+            :returns: The option value.
+            :raises: ConfigurationError naming the option when it is missing or empty.
+        """
+        configuration = self._require_configuration(purpose, ["options[{!r}]".format(option_name)])
+        value = configuration.options.get(option_name, None)
+
+        if not isinstance(value, str) or len(value.strip()) == 0:
+            err_msg_lines = [
+                "Missing Azure platform configuration option for {}.".format(purpose),
+                "  Required option: options[{!r}]".format(option_name),
+                "  Platform type: {!r}".format(configuration.platform_type.to_string())
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        rtnval = value.strip()
+        return rtnval
+
+    def _resolve_trigger_url(self, function_name: str) -> str:
+        """
+            Returns the HTTPS trigger URL configured for a function.
+
+            :param function_name: The name of the function.
+
+            :returns: The trigger URL.
+            :raises: ConfigurationError
+        """
+        configuration = self._require_configuration(
+            "function invocation", ["function_trigger_urls", "function_trigger_url_template"]
+        )
+        rtnval = configuration.resolve_function_trigger_url(function_name)
+        return rtnval
+
+    def _resolve_function_key(self) -> str:
+        """
+            Returns the function key from the credential named by the option
+            ``azure_function_key_credential``.
+
+            :returns: The function key.
+            :raises: ConfigurationError when the option is missing, the credential is not
+                resolved, or it carries no key.
+        """
+        credential_name = self._require_option(self.OPTION_FUNCTION_KEY_CREDENTIAL, "function invocation")
+        resolved = self._configuration.resolved_credentials
+
+        if credential_name not in resolved:
+            err_msg_lines = [
+                "The Azure function key credential is not resolved.",
+                "  options[{!r}]: {!r}".format(self.OPTION_FUNCTION_KEY_CREDENTIAL, credential_name),
+                "  List the credential in 'credential_references' and call resolve_credentials()."
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        credential = resolved[credential_name]
+        if isinstance(credential, str):
+            function_key = credential
+        else:
+            function_key = getattr(credential, "token", None)
+
+        if not isinstance(function_key, str) or len(function_key) == 0:
+            err_msg_lines = [
+                "The Azure function key credential carries no function key.",
+                "  options[{!r}]: {!r}".format(self.OPTION_FUNCTION_KEY_CREDENTIAL, credential_name),
+                "  Credential type: {}".format(type(credential).__name__),
+                "  Expected a credential with a non-empty 'token' (secret-token or api-token category)."
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        rtnval = function_key
+        return rtnval
+
+    def invoke(self, function_name: str, payload: dict,
+               timeout: float = None, *,
+               aspects: Optional[AspectsFunctionInvoke] = None) -> InvocationResult:
+        """
+            Invokes an Azure Function synchronously through its HTTPS trigger.
 
             :param function_name: Name of the Azure Function to invoke.
             :param payload: Dictionary payload serialized as JSON.
+            :param timeout: Optional timeout in seconds of an attempt; the aspects'
+                connection_timeout when None.
+            :param aspects: Optional AspectsFunctionInvoke; the service's aspects when None.
+
+            :returns: An InvocationResult: "success" for a 2xx response; "error" for any other
+                response, with the HTTP status code and a bounded, redacted body excerpt in
+                error_message; "timeout" when the function did not answer in time.
+            :raises: ComputeError when the request could not be sent or no response came back.
+            :raises: ConfigurationError when the trigger URL or function key is not configured.
+        """
+        trigger_url = self._resolve_trigger_url(function_name)
+        function_key = self._resolve_function_key()
+        effective_aspects = aspects if aspects is not None else self._aspects
+
+        rtnval = self._invoker.post(
+            function_name,
+            trigger_url,
+            payload,
+            {self.FUNCTION_KEY_HEADER: function_key},
+            timeout=timeout,
+            aspects=effective_aspects
+        )
+        return rtnval
+
+    def invoke_async(self, function_name: str, payload: dict, *,
+                     aspects: Optional[AspectsFunctionInvoke] = None) -> str:
+        """
+            Invokes an Azure Function through its HTTPS trigger, on the caller's thread like
+            invoke, keeps the outcome for get_invocation_status and returns its request
+            identifier.  A non-2xx response or a timeout is reported through
+            get_invocation_status ("error" / "timeout").
+
+            :param function_name: Name of the function to invoke.
+            :param payload: Dictionary payload serialized as JSON.
+            :param aspects: Optional AspectsFunctionInvoke; the service's aspects when None.
 
             :returns: A request identifier string.
-            :raises: ComputeError
+            :raises: ComputeError when the request could not be sent or no response came back.
+            :raises: ConfigurationError when the invocation is not configured.
         """
-        request_id = str(uuid.uuid4())
+        trigger_url = self._resolve_trigger_url(function_name)
+        function_key = self._resolve_function_key()
+        effective_aspects = aspects if aspects is not None else self._aspects
 
-        try:
-            client = self._get_client()
-            client.invoke(
-                function_name=function_name,
-                payload=payload,
-                async_mode=True
-            )
+        result = self._invoker.post(
+            function_name,
+            trigger_url,
+            payload,
+            {self.FUNCTION_KEY_HEADER: function_key},
+            aspects=effective_aspects
+        )
+        self._invoker.record_result(result)
 
-        except ComputeError:
-            raise
-
-        except Exception as exc:
-            err_msg_lines = [
-                "Azure Functions async invocation failed.",
-                "  Function: {!r}".format(function_name),
-                "  Region: {!r}".format(self._region),
-                "  Error: {}".format(str(exc))
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            logger.warning("%s", err_msg)
-            raise ComputeError(
-                err_msg,
-                function_name=function_name,
-                cause=exc,
-                platform_type=PlatformType.AZURE
-            )
-
-        rtnval = request_id
+        rtnval = result.request_id
         return rtnval
 
     def get_invocation_status(self, request_id: str) -> InvocationResult:
         """
-            Returns a status for async invocations.
+            Returns the InvocationResult of an invocation made by invoke_async.  A request
+            identifier this service did not issue gives an InvocationResult with status
+            "success" and no response, as before (the outcome is not tracked).
 
             :param request_id: The request identifier from invoke_async.
 
             :returns: An InvocationResult representing the current status.
-            :raises: ComputeError
         """
-        rtnval = InvocationResult(
-            status="success",
-            response=None,
-            request_id=request_id
-        )
+        rtnval = self._invoker.get_recorded_result(request_id)
+        if rtnval is None:
+            rtnval = InvocationResult(
+                status="success",
+                response=None,
+                request_id=request_id
+            )
+        return rtnval
+
+    def _has_list_functions_configuration(self) -> bool:
+        """
+            Checks whether the resource group and function app name are configured.
+
+            :returns: True when both options are set.
+        """
+        rtnval = False
+        if self._configuration is not None:
+            options = self._configuration.options
+            resource_group = options.get(self.OPTION_RESOURCE_GROUP, None)
+            app_name = options.get(self.OPTION_FUNCTION_APP_NAME, None)
+            rtnval = isinstance(resource_group, str) and len(resource_group.strip()) > 0 \
+                and isinstance(app_name, str) and len(app_name.strip()) > 0
         return rtnval
 
     def list_functions(self) -> list:
         """
-            Returns a list of available Azure Function names.
+            Returns the names of the functions of the configured function app, using
+            ``web_apps.list_functions(resource_group_name, name)``.  Azure names a function
+            "<app>/<function>"; the function part is returned.
 
             :returns: List of function name strings.
             :raises: ComputeError
+            :raises: ConfigurationError when ``azure_resource_group`` or
+                ``azure_function_app_name`` is not configured.
         """
+        resource_group = self._require_option(self.OPTION_RESOURCE_GROUP, "list_functions")
+        app_name = self._require_option(self.OPTION_FUNCTION_APP_NAME, "list_functions")
+
         try:
             client = self._get_client()
-            response = client.list_functions()
-            functions = getattr(response, "value", response) if response is not None else []
-            rtnval = [getattr(f, "name", str(f)) for f in functions]
+            envelopes = client.web_apps.list_functions(
+                resource_group_name=resource_group,
+                name=app_name
+            )
+
+            rtnval = []
+            for envelope in envelopes:
+                full_name = getattr(envelope, "name", None)
+                if full_name is None:
+                    full_name = str(envelope)
+                function_name = full_name.rsplit("/", 1)[-1]
+                rtnval.append(function_name)
 
         except ComputeError:
             raise
@@ -274,6 +394,8 @@ class AzureComputeService(ComputeService):
         except Exception as exc:
             err_msg_lines = [
                 "Failed to list Azure Functions.",
+                "  Resource group: {!r}".format(resource_group),
+                "  Function app: {!r}".format(app_name),
                 "  Region: {!r}".format(self._region),
                 "  Error: {}".format(str(exc))
             ]
@@ -290,10 +412,20 @@ class AzureComputeService(ComputeService):
 
     def is_available(self) -> bool:
         """
-            Checks whether the Azure Functions service is available.
+            Checks whether the Azure Functions service is available: the function app is
+            configured (``azure_resource_group``, ``azure_function_app_name``) and its
+            functions can be listed.
 
             :returns: True if available, False otherwise.
         """
+        if not self._has_list_functions_configuration():
+            logger.info(
+                "Azure Functions availability not checked: options %r and %r are not configured.",
+                self.OPTION_RESOURCE_GROUP, self.OPTION_FUNCTION_APP_NAME
+            )
+            rtnval = False
+            return rtnval
+
         try:
             self.list_functions()
             rtnval = True
@@ -1221,25 +1353,39 @@ class AzurePlatformAdapter(PlatformAdapter):
         PlatformConfiguration, falling back to the default Azure credential
         chain when no explicit credentials are configured.
 
+        Functions are invoked through their HTTPS triggers; see AzureComputeService
+        for the configuration it reads (function_trigger_urls /
+        function_trigger_url_template and the options azure_function_key_credential,
+        azure_resource_group and azure_function_app_name).
+
         :param configuration: The PlatformConfiguration for the Azure platform.
-        :param functions_client: An optional pre-configured Azure Functions client.
+        :param functions_client: An optional pre-configured WebSiteManagementClient
+            (azure.mgmt.web), used to list functions.
         :param blob_service_client: An optional pre-configured Azure Blob Service client.
         :param servicebus_client: An optional pre-configured Azure Service Bus client.
         :param servicebus_admin_client: An optional pre-configured Azure Service Bus
             administration client.
+        :param function_invoke_aspects: Optional AspectsFunctionInvoke used by the
+            compute service when a call passes none.
+        :param http_opener: An optional object with an ``open(request, timeout=...)``
+            method used by the compute service to send trigger requests.
     """
 
     def __init__(self, configuration: PlatformConfiguration,
                  functions_client=None, blob_service_client=None,
                  servicebus_client=None,
-                 servicebus_admin_client=None) -> None:
+                 servicebus_admin_client=None,
+                 function_invoke_aspects: Optional[AspectsFunctionInvoke] = None,
+                 http_opener=None) -> None:
         super().__init__(configuration=configuration)
         self._region = self._resolve_region()
         self._compute_service = AzureComputeService(
             platform_type=PlatformType.AZURE,
             configuration=configuration,
             region=self._region,
-            functions_client=functions_client
+            functions_client=functions_client,
+            aspects=function_invoke_aspects,
+            http_opener=http_opener
         )
         self._storage_service = AzureStorageService(
             platform_type=PlatformType.AZURE,

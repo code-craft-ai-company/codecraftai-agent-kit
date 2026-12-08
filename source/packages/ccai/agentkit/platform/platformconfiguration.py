@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+import urllib.parse
 
 from typing import Any
 from typing import Dict
@@ -43,21 +44,108 @@ class PlatformConfiguration:
         :param service_endpoint_overrides: An optional dictionary mapping service
             names to endpoint URLs.
         :param options: An optional dictionary of platform-specific options.
+        :param function_trigger_urls: An optional dictionary mapping a function name to
+            the HTTPS trigger URL the compute service posts to when that function is
+            invoked (Azure Functions, GCP Cloud Functions).
+        :param function_trigger_url_template: An optional URL template used for a function
+            that has no entry in ``function_trigger_urls``; the ``{function_name}``
+            placeholder is replaced with the URL-quoted function name, for example
+            ``"https://myapp.azurewebsites.net/api/{function_name}"``.
+
+        A trigger URL must use ``https``; ``http`` is accepted only when the option
+        ``allow_cleartext_credentials`` is True (a local emulator, for example), because the
+        invocation carries a function key or an ID token. Put no key in a trigger URL
+        (no ``?code=...``): the Azure function key comes from a credential reference.
+
+        :raises: ConfigurationError when a function trigger field has the wrong shape.
     """
 
     REQUIRED_FIELDS = ["platform_type"]
 
+    # The placeholder replaced in function_trigger_url_template.
+    FUNCTION_NAME_PLACEHOLDER = "{function_name}"
+
     def __init__(self, platform_type: PlatformType, region: Optional[str] = None,
                  credential_references: Optional[List[str]] = None,
                  service_endpoint_overrides: Optional[Dict[str, str]] = None,
-                 options: Optional[Dict[str, Any]] = None) -> None:
+                 options: Optional[Dict[str, Any]] = None,
+                 function_trigger_urls: Optional[Dict[str, str]] = None,
+                 function_trigger_url_template: Optional[str] = None) -> None:
         self._platform_type = platform_type
         self._region = region
         self._credential_references = list(credential_references) if credential_references is not None else []
         self._service_endpoint_overrides = dict(service_endpoint_overrides) if service_endpoint_overrides is not None else {}
         self._options = dict(options) if options is not None else {}
+        self._function_trigger_urls = self._validate_function_trigger_urls(function_trigger_urls)
+        self._function_trigger_url_template = self._validate_function_trigger_url_template(
+            function_trigger_url_template
+        )
         self._resolved_credentials = {}
         return
+
+    @classmethod
+    def _validate_function_trigger_urls(cls, function_trigger_urls: Optional[Dict[str, str]]) -> Dict[str, str]:
+        """
+            Validates the function_trigger_urls field and returns a copy of it.
+
+            :param function_trigger_urls: The configured mapping of function name to trigger URL, or None.
+
+            :returns: A dictionary mapping function names to trigger URLs.
+            :raises: ConfigurationError
+        """
+        rtnval = {}
+
+        if function_trigger_urls is None:
+            return rtnval
+
+        if not isinstance(function_trigger_urls, dict):
+            err_msg_lines = [
+                "The platform configuration field 'function_trigger_urls' must be a mapping of function name to trigger URL.",
+                "  Type given: {}".format(type(function_trigger_urls).__name__)
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        for function_name, trigger_url in function_trigger_urls.items():
+            is_valid_entry = isinstance(function_name, str) and len(function_name) > 0 \
+                and isinstance(trigger_url, str) and len(trigger_url.strip()) > 0
+            if not is_valid_entry:
+                err_msg_lines = [
+                    "Each 'function_trigger_urls' entry must map a non-empty function name to a non-empty URL string.",
+                    "  Function name: {!r}".format(function_name)
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ConfigurationError(err_msg)
+            rtnval[function_name] = trigger_url.strip()
+
+        return rtnval
+
+    @classmethod
+    def _validate_function_trigger_url_template(cls, function_trigger_url_template: Optional[str]) -> Optional[str]:
+        """
+            Validates the function_trigger_url_template field.
+
+            :param function_trigger_url_template: The configured template, or None.
+
+            :returns: The template string or None.
+            :raises: ConfigurationError
+        """
+        if function_trigger_url_template is None:
+            return None
+
+        is_valid = isinstance(function_trigger_url_template, str) \
+            and cls.FUNCTION_NAME_PLACEHOLDER in function_trigger_url_template
+        if not is_valid:
+            err_msg_lines = [
+                "The platform configuration field 'function_trigger_url_template' must be a string containing {!r}.".format(
+                    cls.FUNCTION_NAME_PLACEHOLDER),
+                "  Value given: {!r}".format(function_trigger_url_template)
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        rtnval = function_trigger_url_template.strip()
+        return rtnval
 
     @property
     def platform_type(self) -> PlatformType:
@@ -107,6 +195,80 @@ class PlatformConfiguration:
             :returns: A dictionary of platform-specific options.
         """
         rtnval = dict(self._options)
+        return rtnval
+
+    @property
+    def function_trigger_urls(self) -> Dict[str, str]:
+        """
+            A defensive copy of the mapping of function name to HTTPS trigger URL.
+
+            :returns: A dictionary mapping function names to trigger URLs.
+        """
+        rtnval = dict(self._function_trigger_urls)
+        return rtnval
+
+    @property
+    def function_trigger_url_template(self) -> Optional[str]:
+        """
+            The optional trigger URL template containing the ``{function_name}`` placeholder.
+
+            :returns: The template string or None.
+        """
+        rtnval = self._function_trigger_url_template
+        return rtnval
+
+    def resolve_function_trigger_url(self, function_name: str) -> str:
+        """
+            Returns the HTTPS trigger URL for a function: its ``function_trigger_urls`` entry
+            when there is one, otherwise ``function_trigger_url_template`` with the
+            ``{function_name}`` placeholder replaced by the URL-quoted function name.
+
+            The URL must be an absolute ``https`` URL; ``http`` is accepted only when the
+            option ``allow_cleartext_credentials`` is True.
+
+            :param function_name: The name of the function to invoke.
+
+            :returns: The trigger URL string.
+            :raises: ConfigurationError when no trigger URL is configured for the function
+                or the URL is not an acceptable absolute URL.
+        """
+        if function_name in self._function_trigger_urls:
+            trigger_url = self._function_trigger_urls[function_name]
+            source_field = "function_trigger_urls[{!r}]".format(function_name)
+        elif self._function_trigger_url_template is not None:
+            quoted_name = urllib.parse.quote(function_name, safe="")
+            trigger_url = self._function_trigger_url_template.replace(self.FUNCTION_NAME_PLACEHOLDER, quoted_name)
+            source_field = "function_trigger_url_template"
+        else:
+            err_msg_lines = [
+                "No HTTPS trigger URL is configured for the function.",
+                "  Function name: {!r}".format(function_name),
+                "  Platform type: {!r}".format(self._platform_type.to_string()),
+                "  Set the platform configuration field 'function_trigger_urls' (function name -> trigger URL)",
+                "  or 'function_trigger_url_template' (a URL containing '{function_name}')."
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        parsed = urllib.parse.urlsplit(trigger_url)
+        allow_cleartext = self._options.get("allow_cleartext_credentials", False) is True
+
+        allowed_schemes = ("https", "http") if allow_cleartext else ("https",)
+        if parsed.scheme.lower() not in allowed_schemes or len(parsed.netloc) == 0:
+            display_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            err_msg_lines = [
+                "The trigger URL configured for the function is not an acceptable absolute URL.",
+                "  Function name: {!r}".format(function_name),
+                "  Configured by: {}".format(source_field),
+                "  URL (query omitted): {!r}".format(display_url),
+                "  Allowed schemes: {}".format(list(allowed_schemes)),
+                "  An 'http' trigger URL needs the option 'allow_cleartext_credentials': True, because the",
+                "  invocation carries a function key or an ID token."
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        rtnval = trigger_url
         return rtnval
 
     @property
@@ -189,6 +351,12 @@ class PlatformConfiguration:
         if len(self._options) > 0:
             rtnval["options"] = dict(self._options)
 
+        if len(self._function_trigger_urls) > 0:
+            rtnval["function_trigger_urls"] = dict(self._function_trigger_urls)
+
+        if self._function_trigger_url_template is not None:
+            rtnval["function_trigger_url_template"] = self._function_trigger_url_template
+
         return rtnval
 
     def to_json(self) -> str:
@@ -258,13 +426,17 @@ class PlatformConfiguration:
         credential_references = data.get("credential_references", None)
         service_endpoint_overrides = data.get("service_endpoint_overrides", None)
         options = data.get("options", None)
+        function_trigger_urls = data.get("function_trigger_urls", None)
+        function_trigger_url_template = data.get("function_trigger_url_template", None)
 
         rtnval = cls(
             platform_type=platform_type,
             region=region,
             credential_references=credential_references,
             service_endpoint_overrides=service_endpoint_overrides,
-            options=options
+            options=options,
+            function_trigger_urls=function_trigger_urls,
+            function_trigger_url_template=function_trigger_url_template
         )
         return rtnval
 

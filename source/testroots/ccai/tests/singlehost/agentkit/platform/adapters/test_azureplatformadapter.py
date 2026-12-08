@@ -69,6 +69,75 @@ def _create_mock_servicebus_client():
 
 
 # ---------------------------------------------------------------------------
+# Helper: HTTPS trigger stand-ins (D78: functions are invoked through their HTTPS trigger)
+# ---------------------------------------------------------------------------
+
+class _StubTriggerResponse:
+    """A stand-in for the HTTP response of a function's HTTPS trigger."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self.headers = {"Content-Type": "application/json"}
+        self._body = body
+
+    def read(self, size=-1):
+        return self._body
+
+    def close(self):
+        return
+
+
+class _StubTriggerOpener:
+    """A stand-in for the urllib opener: answers with a response or raises an error."""
+
+    def __init__(self, status=200, body=b'{"result": "ok"}', error_message=None):
+        self._status = status
+        self._body = body
+        self._error_message = error_message
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if self._error_message is not None:
+            raise RuntimeError(self._error_message)
+        return _StubTriggerResponse(self._status, self._body)
+
+
+class _FunctionKeyResolver:
+    def lookup_credential(self, name):
+        return "test-function-key"
+
+
+def _create_invocation_config():
+    """Creates an Azure configuration with a trigger URL, a function key and the function app."""
+    config = PlatformConfiguration(
+        platform_type=PlatformType.AZURE,
+        credential_references=["function-key"],
+        options={
+            "azure_function_key_credential": "function-key",
+            "azure_resource_group": "rg",
+            "azure_function_app_name": "app",
+        },
+        function_trigger_urls={"my-function": "https://app.azurewebsites.net/api/my-function"}
+    )
+    config.resolve_credentials(_FunctionKeyResolver())
+    return config
+
+
+class _FailingWebApps:
+    """A stand-in for WebSiteManagementClient.web_apps whose list_functions raises."""
+
+    def list_functions(self, resource_group_name, name):
+        raise RuntimeError("access denied")
+
+
+class _FailingWebSiteManagementClient:
+    """A stand-in for the WebSiteManagementClient (azure.mgmt.web)."""
+
+    web_apps = _FailingWebApps()
+
+
+# ---------------------------------------------------------------------------
 # AzurePlatformAdapter tests
 # ---------------------------------------------------------------------------
 
@@ -278,16 +347,12 @@ def test_azure_compute_invoke_success():
     """
     mock_client = _create_mock_functions_client()
 
-    mock_response = Mock()
-    mock_response.configure(recursive=True)
-    mock_response.mock_context().set_attribute("status_code", 200)
-    mock_response.mock_context().set_attribute("text", '{"result": "ok"}')
-
-    mock_client.mock_context().mock_method("invoke", return_value=mock_response)
 
     svc = AzureComputeService(
         platform_type=PlatformType.AZURE,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(200, b'{"result": "ok"}')
     )
 
     result = svc.invoke("my-function", {"key": "value"})
@@ -305,16 +370,12 @@ def test_azure_compute_invoke_error_status():
     """
     mock_client = _create_mock_functions_client()
 
-    mock_response = Mock()
-    mock_response.configure(recursive=True)
-    mock_response.mock_context().set_attribute("status_code", 500)
-    mock_response.mock_context().set_attribute("text", "Internal Server Error")
-
-    mock_client.mock_context().mock_method("invoke", return_value=mock_response)
 
     svc = AzureComputeService(
         platform_type=PlatformType.AZURE,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(500, b"Internal Server Error")
     )
 
     result = svc.invoke("my-function", {"key": "value"})
@@ -330,13 +391,12 @@ def test_azure_compute_invoke_raises_compute_error_on_exception():
         Verify that invoke raises ComputeError when the client raises.
     """
     mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method(
-        "invoke", side_effect=_raise_runtime_error("connection failed")
-    )
 
     svc = AzureComputeService(
         platform_type=PlatformType.AZURE,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(error_message="connection failed")
     )
 
     raised = False
@@ -358,11 +418,11 @@ def test_azure_compute_invoke_async_returns_request_id():
         Verify that invoke_async returns a request ID string.
     """
     mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method("invoke", return_value=None)
-
     svc = AzureComputeService(
         platform_type=PlatformType.AZURE,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=mock_client,
+        http_opener=_StubTriggerOpener(200, b"{}")
     )
 
     request_id = svc.invoke_async("my-function", {"key": "value"})
@@ -378,14 +438,10 @@ def test_azure_compute_list_functions_raises_compute_error_on_exception():
     """
         Verify that list_functions raises ComputeError on client exception.
     """
-    mock_client = _create_mock_functions_client()
-    mock_client.mock_context().mock_method(
-        "list_functions", side_effect=_raise_runtime_error("access denied")
-    )
-
     svc = AzureComputeService(
         platform_type=PlatformType.AZURE,
-        functions_client=mock_client
+        configuration=_create_invocation_config(),
+        functions_client=_FailingWebSiteManagementClient()
     )
 
     raised = False
